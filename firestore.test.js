@@ -277,6 +277,12 @@ test("AppBlueprint, DynamicRule, and DynamicWidget: live reshaping schema enforc
     enabled: false,
     updatedAt: new Date(Date.now() - 400),
   }));
+  await assertSucceeds(ruleCollection.doc("future_disabled").set({
+    ...ruleBase,
+    triggerType: "ON_FUTURE_EVENT",
+    actionType: "FUTURE_ACTION",
+    enabled: false,
+  }));
 
   // Widget creation & validation
   await assertSucceeds(
