@@ -328,10 +328,18 @@ class MeshViewModel(
                 )
 
                 // Check if remote Hermes embedded a live reshape patch
+                // Remote nodes may suggest patches, but incoming chat is untrusted data.
+                // Never apply remote blueprint or automation changes automatically.
                 jarvisOrchestrator.extractHermesPatch(body)?.let { (bpPatch, rulePatch) ->
-                    if (bpPatch != null) applyPatchAndSave(bpPatch, "Reshaped by $sender")
-                    if (rulePatch != null) saveRuleSpec(rulePatch)
-                    speakAndLogJarvis("$sender dynamically updated your Mesh blueprint.")
+                    val proposed = buildList {
+                        if (bpPatch != null) add("blueprint")
+                        if (rulePatch != null) add("automation rule")
+                    }.joinToString(" and ")
+                    if (proposed.isNotBlank()) {
+                        speakAndLogJarvis(
+                            "$sender proposed a $proposed change. It was not applied; operator approval is required."
+                        )
+                    }
                 }
 
                 // Evaluate dynamic automation rules
@@ -622,6 +630,28 @@ class MeshViewModel(
     ) {
         speakAndLogJarvis(plan.spokenReply, threadId, speakResult)
 
+        // Model output is a proposal, not an authorization token. Keep discovery,
+        // status pings and opening OS settings available; gate all side effects.
+        val approvalRequiredActions = setOf(
+            "CREATE_THREAD",
+            "SEND_MESSAGE",
+            "PAUSE_DM",
+            "RESUME_DM",
+            "ROLLBACK_BLUEPRINT",
+            "RESHAPE_APP",
+            "ADD_RULE",
+            "ADD_WIDGET"
+        )
+        if (plan.actionType in approvalRequiredActions) {
+            speakAndLogJarvis(
+                "Jarvis proposed ${plan.actionType}, but this action was not executed. " +
+                    "Operator approval is required before messages, automation, or app changes can run.",
+                threadId,
+                speakResult
+            )
+            return
+        }
+
         when (plan.actionType) {
             "CREATE_THREAD" -> {
                 val mode = ThreadMode.entries.firstOrNull { it.name == plan.threadMode }
@@ -832,6 +862,14 @@ class MeshViewModel(
     }
 
     fun saveRuleSpec(spec: RulePatchSpec, existingId: String? = null) {
+        val supportedTriggers = setOf("ON_MESSAGE_RECEIVED", "ON_KEYWORD")
+        val supportedActions = setOf("FORWARD_TO_AGENT", "SPEAK_TTS", "APPLY_THEME_PRESET")
+        if (spec.triggerType !in supportedTriggers || spec.actionType !in supportedActions) {
+            cloudErrorFlow.value =
+                "Unsupported automation combination: ${spec.triggerType} / ${spec.actionType}. " +
+                    "This rule was not saved or enabled."
+            return
+        }
         viewModelScope.launch {
             cloudRepository.saveRule(
                 ruleId = existingId ?: "rule_${UUID.randomUUID().toString().take(8)}",
