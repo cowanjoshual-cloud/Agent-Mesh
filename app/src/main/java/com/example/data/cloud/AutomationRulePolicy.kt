@@ -20,13 +20,14 @@ object AutomationRulePolicy {
         actionType: String,
         enabled: Boolean
     ): String? {
+        // Disabled legacy/future rules are inert and must remain disable-able for migration.
+        if (!enabled) return null
         if (triggerType !in knownTriggerTypes) {
             return "Unknown automation trigger: $triggerType."
         }
         if (actionType !in knownActionTypes) {
             return "Unknown automation action: $actionType."
         }
-        if (!enabled) return null
 
         if (triggerType !in supportedTriggerTypes) {
             return "Automation trigger $triggerType is not implemented yet; keep the rule disabled."
