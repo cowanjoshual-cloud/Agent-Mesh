@@ -40,7 +40,7 @@ This checklist is intentionally ordered by risk. Feature work that increases rem
 - Repository coroutine failures are logged rather than silently discarded.
 - Thread deletion drains all message documents in repeated batches of 200 before deleting the parent.
 
-The branch passed Android unit tests and debug APK assembly on GitHub Actions run #50 at commit `48d3dc2` (JDK 21, Robolectric SDK 36, CI-only Firebase placeholder and throwaway debug signing key). The subsequent durable event-ID changes still require a fresh CI run. Physical-device and end-to-end testing remain outstanding.
+The branch passed Android unit tests and debug APK assembly on GitHub Actions run #54 at commit `f51131f` (JDK 21, Robolectric SDK 36, CI-only Firebase placeholder and throwaway debug signing key). Physical-device and production Firebase sign-in testing remain outstanding.
 
 ## P2 - coordination foundations
 
