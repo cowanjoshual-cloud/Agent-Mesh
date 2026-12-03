@@ -37,13 +37,17 @@ class PhoneHubServer(
     private var httpServerSocket: ServerSocket? = null
     private var httpJob: Job? = null
     private val namedClients = ConcurrentHashMap<String, WebSocket>()
+    @Volatile
+    private var activeAuthToken: String = ""
 
-    fun start(httpPort: Int, wsPort: Int, tailscaleIp: String?) {
+    fun start(httpPort: Int, wsPort: Int, tailscaleIp: String?, authToken: String = "") {
         stop()
-        val bindLabel = tailscaleIp ?: "0.0.0.0"
+        val bindAddress = tailscaleIp?.trim()?.takeIf { it.isNotEmpty() } ?: "0.0.0.0"
+        val bindLabel = bindAddress
+        activeAuthToken = authToken.trim()
 
         try {
-            val server = InternalWsServer(InetSocketAddress("0.0.0.0", wsPort)).apply {
+            val server = InternalWsServer(InetSocketAddress(bindAddress, wsPort)).apply {
                 isReuseAddr = true
                 connectionLostTimeout = 25
             }
@@ -51,7 +55,7 @@ class PhoneHubServer(
             wsServer = server
 
             httpJob = scope.launch(Dispatchers.IO) {
-                runHttpServer(httpPort, wsPort, bindLabel)
+                runHttpServer(httpPort, wsPort, bindAddress, bindLabel)
             }
             onStatusChanged(TransportStatus.HOSTING, "Phone Hub · $bindLabel:$wsPort")
         } catch (t: Throwable) {
@@ -105,11 +109,11 @@ class PhoneHubServer(
         onClientCountChanged(0)
     }
 
-    private suspend fun runHttpServer(httpPort: Int, wsPort: Int, displayIp: String) {
+    private suspend fun runHttpServer(httpPort: Int, wsPort: Int, bindAddress: String, displayIp: String) {
         val server = try {
             ServerSocket().apply {
                 reuseAddress = true
-                bind(InetSocketAddress("0.0.0.0", httpPort))
+                bind(InetSocketAddress(bindAddress, httpPort))
             }
         } catch (t: Throwable) {
             onStatusChanged(
@@ -141,13 +145,30 @@ class PhoneHubServer(
             sock.soTimeout = 4000
             val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
             val requestLine = reader.readLine() ?: return
-            val path = requestLine.split(" ").getOrNull(1)?.substringBefore('?') ?: "/"
+            val rawTarget = requestLine.split(" ").getOrNull(1) ?: "/"
+            val path = rawTarget.substringBefore('?')
+            val queryToken = rawTarget.substringAfter('?', "")
+                .split("&")
+                .firstOrNull { it.startsWith("token=") }
+                ?.substringAfter("token=")
+            var headerToken: String? = null
             while (true) {
                 val line = reader.readLine() ?: break
                 if (line.isEmpty()) break
+                if (line.startsWith("Authorization:", ignoreCase = true)) {
+                    val value = line.substringAfter(":").trim()
+                    if (value.startsWith("Bearer ", ignoreCase = true)) {
+                        headerToken = value.substring(7).trim()
+                    }
+                }
             }
 
             val out = sock.getOutputStream()
+            val expectedToken = activeAuthToken
+            if (expectedToken.isNotEmpty() && headerToken != expectedToken && queryToken != expectedToken) {
+                writeHttp(out, 401, "Unauthorized", "text/plain; charset=utf-8", "unauthorized")
+                return
+            }
             when (path) {
                 "/api/messages" -> {
                     val messages = historyProvider()
@@ -198,6 +219,24 @@ class PhoneHubServer(
 
     private inner class InternalWsServer(address: InetSocketAddress) : WebSocketServer(address) {
         override fun onOpen(conn: WebSocket, handshake: ClientHandshake) {
+            val expectedToken = activeAuthToken
+            if (expectedToken.isNotEmpty()) {
+                val descriptor = handshake.resourceDescriptor ?: ""
+                val queryToken = descriptor.substringAfter('?', "")
+                    .split("&")
+                    .firstOrNull { it.startsWith("token=") }
+                    ?.substringAfter("token=")
+                val authHeader = handshake.getFieldValue("Authorization").trim()
+                val bearerToken = if (authHeader.startsWith("Bearer ", ignoreCase = true)) {
+                    authHeader.substring(7).trim()
+                } else {
+                    null
+                }
+                if (queryToken != expectedToken && bearerToken != expectedToken) {
+                    conn.close(1008, "Unauthorized")
+                    return
+                }
+            }
             onClientCountChanged(connections.size)
         }
 

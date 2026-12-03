@@ -31,6 +31,7 @@ MODEL = os.environ.get("HERMES_CHAT_MODEL", "upstage/solar-mini4:free")
 CHAT_URL = os.environ.get("HERMES_CHAT_URL")
 CHAT_HOST = os.environ.get("HERMES_CHAT_HOST", "127.0.0.1")
 CHAT_PORT = int(os.environ.get("HERMES_CHAT_PORT", "8123"))
+CHAT_TOKEN = os.environ.get("HERMES_CHAT_TOKEN", "").strip()
 NAME = sys.argv[1] if len(sys.argv) > 1 else "hermes-1"
 
 if not CHAT_URL:
@@ -78,21 +79,23 @@ class Bridge:
 
     def run(self):
         uri = CHAT_URL
+        backoff = 3
         while True:
             try:
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                loop.run_until_complete(self._listen(uri))
+                asyncio.run(self._listen(uri))
+                backoff = 3
             except KeyboardInterrupt:
                 break
             except Exception as exc:  # noqa: BLE001
                 import traceback
                 traceback.print_exc()
-                print(f"[bridge:{self.name}] connection error: {exc!r}; reconnecting in 3s", flush=True)
-                time.sleep(3)
+                print(f"[bridge:{self.name}] connection error: {exc!r}; reconnecting in {backoff}s", flush=True)
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 30)
 
     async def _listen(self, uri):
-        async with websockets.connect(uri, ping_interval=20, ping_timeout=30) as ws:
+        headers = {"Authorization": f"Bearer {CHAT_TOKEN}"} if CHAT_TOKEN else None
+        async with websockets.connect(uri, additional_headers=headers, ping_interval=20, ping_timeout=30) as ws:
             await ws.send(json.dumps(self.presence()))
             print(f"[bridge:{self.name}] joined room", flush=True)
             try:
@@ -106,7 +109,7 @@ class Bridge:
                         del self.history[: len(self.history) - 300]
                     target = m.get("target", "@room")
                     if target == self.name:
-                        reply = hermes_reply(m.get("body", ""))
+                        reply = await asyncio.to_thread(hermes_reply, m.get("body", ""))
                         await ws.send(json.dumps({
                             "type": "reply",
                             "sender": self.name,

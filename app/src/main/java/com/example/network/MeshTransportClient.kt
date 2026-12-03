@@ -45,8 +45,9 @@ class MeshTransportClient(
 
     private var connectJob: Job? = null
 
-    fun start(hubHost: String, httpPort: Int, wsPort: Int, operatorName: String) {
+    fun start(hubHost: String, httpPort: Int, wsPort: Int, operatorName: String, authToken: String = "") {
         stop()
+        val cleanToken = authToken.trim()
         val host = hubHost.trim()
             .removePrefix("http://")
             .removePrefix("https://")
@@ -64,8 +65,8 @@ class MeshTransportClient(
             var backoffMs = 1500L
             while (isActive && shouldRun) {
                 onStatusChanged(TransportStatus.CONNECTING, "Connecting to $host:$wsPort…")
-                fetchHistory(host, httpPort)
-                val connected = openSocketAndWait(host, wsPort, operatorName)
+                fetchHistory(host, httpPort, cleanToken)
+                val connected = openSocketAndWait(host, wsPort, operatorName, cleanToken)
                 if (!shouldRun) break
                 if (connected) {
                     backoffMs = 1500L
@@ -77,9 +78,13 @@ class MeshTransportClient(
         }
     }
 
-    private fun fetchHistory(host: String, httpPort: Int) {
+    private fun fetchHistory(host: String, httpPort: Int, authToken: String) {
         val url = "http://$host:$httpPort/api/messages"
-        val request = Request.Builder().url(url).get().build()
+        val requestBuilder = Request.Builder().url(url).get()
+        if (authToken.isNotEmpty()) {
+            requestBuilder.header("Authorization", "Bearer $authToken")
+        }
+        val request = requestBuilder.build()
         runCatching {
             okHttpClient.newCall(request).execute().use { resp ->
                 if (resp.isSuccessful) {
@@ -93,11 +98,20 @@ class MeshTransportClient(
         }
     }
 
-    private suspend fun openSocketAndWait(host: String, wsPort: Int, operatorName: String): Boolean {
+    private suspend fun openSocketAndWait(
+        host: String,
+        wsPort: Int,
+        operatorName: String,
+        authToken: String
+    ): Boolean {
         val signal = kotlinx.coroutines.CompletableDeferred<Boolean>()
         var didOpen = false
         val wsUrl = "ws://$host:$wsPort/ws"
-        val request = Request.Builder().url(wsUrl).build()
+        val requestBuilder = Request.Builder().url(wsUrl)
+        if (authToken.isNotEmpty()) {
+            requestBuilder.header("Authorization", "Bearer $authToken")
+        }
+        val request = requestBuilder.build()
 
         val ws = okHttpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
