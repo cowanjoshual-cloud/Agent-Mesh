@@ -241,7 +241,7 @@ fun AgentManagerScreen(
                             modifier = Modifier.size(16.dp)
                         )
                         Text(
-                            text = "1-Line Installer for ThinkStation P920 & Laptops",
+                            text = "Installer Download for ThinkStation P920 & Laptops",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurface,
                             fontWeight = FontWeight.SemiBold
