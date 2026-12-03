@@ -283,6 +283,14 @@ test("AppBlueprint, DynamicRule, and DynamicWidget: live reshaping schema enforc
     actionType: "FUTURE_ACTION",
     enabled: false,
   }));
+  await assertFails(ruleCollection.doc("future_disabled").update({
+    enabled: true,
+    updatedAt: new Date(Date.now() - 300),
+  }));
+  await assertSucceeds(ruleCollection.doc("future_disabled").update({
+    enabled: false,
+    updatedAt: new Date(Date.now() - 200),
+  }));
 
   // Widget creation & validation
   await assertSucceeds(
