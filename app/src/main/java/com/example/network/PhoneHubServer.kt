@@ -40,10 +40,17 @@ class PhoneHubServer(
 
     fun start(httpPort: Int, wsPort: Int, tailscaleIp: String?) {
         stop()
-        val bindLabel = tailscaleIp ?: "0.0.0.0"
+        val bindLabel = tailscaleIp?.trim()?.takeIf { isTailscaleIpv4(it) }
+        if (bindLabel == null) {
+            onStatusChanged(
+                TransportStatus.ERROR,
+                "Phone Hub refused to start: a valid Tailscale IPv4 address is required. It will not bind to 0.0.0.0."
+            )
+            return
+        }
 
         try {
-            val server = InternalWsServer(InetSocketAddress("0.0.0.0", wsPort)).apply {
+            val server = InternalWsServer(InetSocketAddress(bindLabel, wsPort)).apply {
                 isReuseAddr = true
                 connectionLostTimeout = 25
             }
@@ -51,7 +58,7 @@ class PhoneHubServer(
             wsServer = server
 
             httpJob = scope.launch(Dispatchers.IO) {
-                runHttpServer(httpPort, wsPort, bindLabel)
+                runHttpServer(httpPort, wsPort, bindLabel, bindLabel)
             }
             onStatusChanged(TransportStatus.HOSTING, "Phone Hub · $bindLabel:$wsPort")
         } catch (t: Throwable) {
@@ -105,11 +112,11 @@ class PhoneHubServer(
         onClientCountChanged(0)
     }
 
-    private suspend fun runHttpServer(httpPort: Int, wsPort: Int, displayIp: String) {
+    private suspend fun runHttpServer(httpPort: Int, wsPort: Int, displayIp: String, bindIp: String) {
         val server = try {
             ServerSocket().apply {
                 reuseAddress = true
-                bind(InetSocketAddress("0.0.0.0", httpPort))
+                bind(InetSocketAddress(bindIp, httpPort))
             }
         } catch (t: Throwable) {
             onStatusChanged(
@@ -196,6 +203,14 @@ class PhoneHubServer(
         out.write(bytes)
     }
 
+    private fun isTailscaleIpv4(value: String): Boolean {
+        val parts = value.split(".")
+        if (parts.size != 4) return false
+        val octets = parts.map { it.toIntOrNull() ?: return false }
+        return octets.all { it in 0..255 } &&
+            octets[0] == 100 && octets[1] in 64..127
+    }
+
     private inner class InternalWsServer(address: InetSocketAddress) : WebSocketServer(address) {
         override fun onOpen(conn: WebSocket, handshake: ClientHandshake) {
             onClientCountChanged(connections.size)
@@ -246,9 +261,11 @@ class PhoneHubServer(
             <h1>HERMES MESH · PHONE HUB LIVE</h1>
             <p>HTTP history &amp; auto-installer active on port $httpPort. WebSocket mesh active on port $wsPort.</p>
             <p><strong>Linux / macOS one-line install &amp; join:</strong></p>
-            <code>curl -fsSL http://$ip:$httpPort/install.sh | bash</code>
+            <code>curl -fsSL http://$ip:$httpPort/install.sh -o hermes-mesh-install.sh</code>
+            <p>Inspect the downloaded script before running it with bash.</p>
             <p><strong>Windows PowerShell one-line install &amp; join:</strong></p>
-            <code>irm http://$ip:$httpPort/install.ps1 | iex</code>
+            <code>Invoke-WebRequest http://$ip:$httpPort/install.ps1 -OutFile .\\hermes-mesh-install.ps1</code>
+            <p>Inspect the downloaded script before running it in PowerShell.</p>
           </div>
         </body>
         </html>
