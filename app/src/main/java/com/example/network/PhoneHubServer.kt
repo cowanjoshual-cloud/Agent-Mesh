@@ -197,6 +197,11 @@ class PhoneHubServer(
         val header = "HTTP/1.1 $code $status\r\n" +
             "Content-Type: $contentType\r\n" +
             "Cache-Control: no-store\r\n" +
+            "X-Content-Type-Options: nosniff\r\n" +
+            "X-Frame-Options: DENY\r\n" +
+            "Referrer-Policy: no-referrer\r\n" +
+            "Cross-Origin-Resource-Policy: same-origin\r\n" +
+            "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n" +
             "Content-Length: ${bytes.size}\r\n" +
             "Connection: close\r\n\r\n"
         out.write(header.toByteArray(Charsets.UTF_8))
