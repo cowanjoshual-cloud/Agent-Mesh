@@ -19,7 +19,7 @@ This checklist is intentionally ordered by risk. Feature work that increases rem
 ## P1 - correct reliability defects
 
 - [x] Tailscale online state now requires a Tailscale IPv4/IPv6 address or a Tailscale MagicDNS domain, not merely any active Android VPN.
-- [x] Reject unsupported trigger/action combinations when creating or editing rules.
+- [x] Enforce implemented automation trigger/action combinations in the ViewModel, cloud repository and Firestore rules; disabled legacy rules remain disable-able but cannot be re-enabled.
 - [x] Delete Firestore message subcollections before deleting a thread parent (now drains in 200-document batches).
 - [ ] Make large deletion resumable and test more than 200 messages.
 - [x] Persist non-empty event IDs in Room and reject duplicate IDs across process restarts; retain tombstones for 30 days. This is deduplication only: origin identity is unauthenticated, packets without IDs are not covered, and pending work is not recoverable after a crash between recording and processing.
@@ -32,7 +32,7 @@ This checklist is intentionally ordered by risk. Feature work that increases rem
 - Phone Hub refuses to bind without a detected Tailscale IPv4 address and binds HTTP and WebSocket listeners to that address rather than all interfaces.
 - Remote `[MESH_PATCH]` content is no longer applied automatically.
 - Jarvis model plans cannot send messages, create threads/rules/widgets, alter relay state, or change the blueprint without a future operator approval workflow.
-- Unsupported automation trigger/action combinations are rejected by the app's rule-save path.
+- Automation rules share one supported-combination policy across the ViewModel and cloud repository; Firestore rules enforce it server-side. Unsupported legacy rules can remain disabled for safe migration but cannot be re-enabled.
 - Tailnet API keys are encrypted with AES-GCM using a non-exportable Android Keystore key; legacy plaintext values are migrated asynchronously.
 - The Tailnet DataStore file is excluded from Android cloud backup and device transfer.
 - Tailscale online state now requires a tailnet address or MagicDNS domain and no longer treats an unrelated Android VPN as a Tailscale connection.

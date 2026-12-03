@@ -168,6 +168,10 @@ service cloud.firestore {
              data.actionPayload is string &&
              data.actionPayload.size() <= 1000 &&
              data.enabled is bool &&
+             (!data.enabled ||
+               (data.triggerType in ['ON_MESSAGE_RECEIVED', 'ON_KEYWORD'] &&
+                data.actionType in ['FORWARD_TO_AGENT', 'SPEAK_TTS', 'APPLY_THEME_PRESET'] &&
+                (data.triggerType != 'ON_KEYWORD' || data.triggerFilter.size() > 0))) &&
              data.createdAt is timestamp &&
              data.createdAt <= request.time &&
              data.updatedAt is timestamp &&

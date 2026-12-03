@@ -9,6 +9,7 @@ import com.example.ai.JarvisOrchestrator
 import com.example.ai.JarvisVoiceEngine
 import com.example.ai.RulePatchSpec
 import com.example.data.HermesMeshRepository
+import com.example.data.cloud.AutomationRulePolicy
 import com.example.data.cloud.CloudMeshRepository
 import com.example.data.cloud.DynamicRuleCloud
 import com.example.data.cloud.DynamicWidgetCloud
@@ -862,12 +863,14 @@ class MeshViewModel(
     }
 
     fun saveRuleSpec(spec: RulePatchSpec, existingId: String? = null) {
-        val supportedTriggers = setOf("ON_MESSAGE_RECEIVED", "ON_KEYWORD")
-        val supportedActions = setOf("FORWARD_TO_AGENT", "SPEAK_TTS", "APPLY_THEME_PRESET")
-        if (spec.triggerType !in supportedTriggers || spec.actionType !in supportedActions) {
-            cloudErrorFlow.value =
-                "Unsupported automation combination: ${spec.triggerType} / ${spec.actionType}. " +
-                    "This rule was not saved or enabled."
+        val validationError = AutomationRulePolicy.validationError(
+            triggerType = spec.triggerType,
+            triggerFilter = spec.triggerFilter,
+            actionType = spec.actionType,
+            enabled = true
+        )
+        if (validationError != null) {
+            cloudErrorFlow.value = validationError
             return
         }
         viewModelScope.launch {
@@ -885,6 +888,17 @@ class MeshViewModel(
     }
 
     fun toggleRuleEnabled(rule: DynamicRuleCloud) {
+        val nextEnabled = !rule.enabled
+        val validationError = AutomationRulePolicy.validationError(
+            triggerType = rule.triggerType,
+            triggerFilter = rule.triggerFilter,
+            actionType = rule.actionType,
+            enabled = nextEnabled
+        )
+        if (validationError != null) {
+            cloudErrorFlow.value = "Cannot enable this legacy rule: $validationError"
+            return
+        }
         viewModelScope.launch {
             cloudRepository.saveRule(
                 ruleId = rule.id,
@@ -894,7 +908,7 @@ class MeshViewModel(
                 actionType = rule.actionType,
                 actionTarget = rule.actionTarget,
                 actionPayload = rule.actionPayload,
-                enabled = !rule.enabled
+                enabled = nextEnabled
             )
         }
     }
