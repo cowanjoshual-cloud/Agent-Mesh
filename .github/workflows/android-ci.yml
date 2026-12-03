@@ -94,6 +94,9 @@ jobs:
       - name: Assemble debug APK
         run: ./gradlew --no-daemon assembleDebug
 
+      - name: Run Android lint
+        run: ./gradlew --no-daemon --no-configuration-cache lintDebug
+
       - name: Upload debug APK artifact
         uses: actions/upload-artifact@v6
         with:
