@@ -628,8 +628,6 @@ class MeshViewModel(
         threadId: String,
         speakResult: Boolean
     ) {
-        speakAndLogJarvis(plan.spokenReply, threadId, speakResult)
-
         // Model output is a proposal, not an authorization token. Keep discovery,
         // status pings and opening OS settings available; gate all side effects.
         val approvalRequiredActions = setOf(
@@ -644,13 +642,15 @@ class MeshViewModel(
         )
         if (plan.actionType in approvalRequiredActions) {
             speakAndLogJarvis(
-                "Jarvis proposed ${plan.actionType}, but this action was not executed. " +
-                    "Operator approval is required before messages, automation, or app changes can run.",
+                "Jarvis proposed ${plan.actionType}, but did not execute it. " +
+                    "Operator approval is required. Proposed response: ${plan.spokenReply}",
                 threadId,
                 speakResult
             )
             return
         }
+
+        speakAndLogJarvis(plan.spokenReply, threadId, speakResult)
 
         when (plan.actionType) {
             "CREATE_THREAD" -> {
