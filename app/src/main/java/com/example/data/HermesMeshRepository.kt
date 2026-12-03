@@ -44,6 +44,8 @@ import kotlinx.coroutines.launch
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
+private const val TAG = "HermesMeshRepository"
+
 data class AgentReplyNotificationEvent(
     val sender: String,
     val body: String,
