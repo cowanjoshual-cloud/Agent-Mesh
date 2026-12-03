@@ -4,35 +4,43 @@ This checklist is intentionally ordered by risk. Feature work that increases rem
 
 ## P0 - protect the current prototype
 
-- [ ] Stop exposing unauthenticated Phone Hub endpoints to untrusted networks.
+- [x] Stop exposing the Phone Hub on wildcard interfaces: both listeners now bind only to the detected Tailscale IPv4 address and fail closed if unavailable. Per-device authentication remains open.
 - [ ] Define authenticated node enrollment and revocation.
 - [ ] Add authenticated WebSocket handshake before accepting packets.
 - [ ] Authenticate and authorize HTTP history and installer endpoints.
 - [ ] Replace nickname-based identity with stable device identity.
 - [ ] Add packet schema versioning, signatures, unique event IDs and replay rejection.
-- [ ] Make remote blueprint/rule patches proposals requiring local approval.
-- [ ] Add a central policy gateway for Jarvis actions and automation side effects.
-- [ ] Encrypt stored Tailscale/API credentials with Android Keystore-backed keys.
-- [ ] Exclude secrets from Android backups and test credential migration/rotation.
+- [x] Stop automatic remote patch application; incoming patches are announced as proposals and left unapplied. A dedicated approval inbox remains open.
+- [x] Fail closed on model-generated message, thread, rule, widget, relay and blueprint side effects until approval exists. A reusable policy gateway and approval UI remain open.
+- [x] Encrypt Tailnet API credentials with AES-GCM and a non-exportable Android Keystore key; migrate legacy plaintext values on startup.
+- [x] Exclude the Tailnet DataStore file from cloud backup and device transfer. Physical-device migration/recovery testing remains open.
 - [ ] Migrate HTTP/WebSocket transport to authenticated TLS/WSS or document and enforce an equivalent secure transport boundary.
 
 ## P1 - correct reliability defects
 
-- [ ] Distinguish generic Android VPN state from actual Tailscale state.
-- [ ] Make unsupported automation triggers/actions impossible to enable, or implement them.
+- [x] Tailscale online state now requires a Tailscale IPv4 or IPv6 address, not merely any active Android VPN.
+- [x] Reject unsupported trigger/action combinations when creating or editing rules.
 - [x] Delete Firestore message subcollections before deleting a thread parent (now drains in 200-document batches).
 - [ ] Make large deletion resumable and test more than 200 messages.
-- [ ] Persist event IDs and reject duplicate delivery before rules, relay or actions execute.
+- [ ] Persist event IDs and reject replay across process restarts. (In-process duplicate packet-ID suppression is implemented; no durable event journal yet.)
 - [ ] Define background-service ownership of transport start/stop and process restart recovery.
 - [x] Replace silent repository coroutine exception handling with Android error logging; visible diagnostics remain open.
 - [ ] Add reconnect, network-switch, process-death and duplicate-delivery tests.
 
 ## Changes already made in this branch
 
-- Repository-level uncaught coroutine failures are no longer silently discarded; they are written to Android error logs.
-- Thread deletion now drains all message documents in bounded batches before deleting the parent document, instead of stopping after the first 200 messages.
+- Phone Hub refuses to bind without a detected Tailscale IPv4 address and binds HTTP and WebSocket listeners to that address rather than all interfaces.
+- Remote `[MESH_PATCH]` content is no longer applied automatically.
+- Jarvis model plans cannot send messages, create threads/rules/widgets, alter relay state, or change the blueprint without a future operator approval workflow.
+- Unsupported automation trigger/action combinations are rejected by the app's rule-save path.
+- Tailnet API keys are encrypted with AES-GCM using a non-exportable Android Keystore key; legacy plaintext values are migrated asynchronously.
+- The Tailnet DataStore file is excluded from Android cloud backup and device transfer.
+- Tailscale online state no longer treats an unrelated Android VPN as a Tailscale connection.
+- Duplicate packets with IDs are suppressed in-process using a bounded cache; replay protection is not durable across restarts.
+- Repository coroutine failures are logged rather than silently discarded.
+- Thread deletion drains all message documents in repeated batches of 200 before deleting the parent.
 
-These source changes have not yet been compiled or exercised against Firebase. CI and runtime tests remain required.
+The Kotlin source has not yet passed a complete build. CI initially failed on a missing repository log tag (now corrected) and absent production Firebase configuration (the workflow now generates a throwaway CI-only configuration). Re-run CI before treating this branch as build-verified.
 
 ## P2 - coordination foundations
 
