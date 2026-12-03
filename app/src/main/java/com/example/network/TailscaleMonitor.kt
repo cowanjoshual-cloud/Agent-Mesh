@@ -168,8 +168,6 @@ class TailscaleMonitor(private val context: Context) {
         }
         activeVpnNetwork = foundVpn
         activeLanNetwork = foundLan
-        val vpnActive = foundVpn != null
-
         val vpnDomains = foundVpn?.let { network ->
             runCatching {
                 connectivityManager.getLinkProperties(network)
