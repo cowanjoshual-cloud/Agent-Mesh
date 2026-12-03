@@ -1,0 +1,8 @@
+{
+  "name": "Remix Hermes Mesh",
+  "description": "Real-time Tailscale multi-agent chat console and 7-slot Agent Manager for coordinating Hermes agents.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
