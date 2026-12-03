@@ -2,33 +2,33 @@
 
 ## Current security posture
 
-Hermes Mesh is an active prototype. **Do not expose the Phone Hub to an untrusted network or treat a connected node as trusted merely because it can reach the Tailscale network.** The current transport is not yet an authenticated application protocol.
+Hermes Mesh is an active prototype. **Do not expose the Phone Hub to an untrusted network or treat a connected node as trusted merely because it can reach the Tailscale network.** The hub now binds only to a detected Tailscale IPv4 address and refuses to start if one is unavailable. This is network-interface restriction, not per-device application authentication: every peer allowed by the tailnet network policy can still reach the unauthenticated protocol.
 
 The following findings were confirmed by static source inspection on 2026-12-03. This is not a penetration test or a runtime audit.
 
 | Severity | Finding | Current evidence | Required remediation |
 |---|---|---|---|
-| Critical | Phone Hub accepts unauthenticated WebSocket peers and broadcasts packets | `PhoneHubServer.kt`: WebSocket server binds to `0.0.0.0`; `onOpen` does not authenticate; `onMessage` accepts a parsed `WirePacket`, updates names from presence packets, invokes the packet callback and relays the message | Add authenticated device enrollment, per-device keys, challenge/response, signed packets, authorization and replay protection before accepting any packet |
-| Critical | Phone Hub HTTP endpoints expose message history and executable installer scripts without authentication | `PhoneHubServer.kt`: `/api/messages`, `/install.sh`, `/install.ps1` and `/bridge.py` are served without caller authentication | Require an authenticated, authorized client; remove public installer endpoints or replace them with short-lived, signed, device-scoped enrollment downloads |
-| High | Remote messages can change local app behavior | `MeshViewModel.kt` extracts remote Hermes patches and applies blueprint/rule changes during incoming-message processing | Change remote changes to proposals; require explicit local approval and per-device permissions before applying |
+| High | Phone Hub accepts any peer that can reach its Tailscale interface | `PhoneHubServer.kt`: both listeners now bind only to the detected Tailscale IPv4 address; no per-device handshake or packet authentication exists | Add authenticated device enrollment, per-device keys, challenge/response, signed packets and authorization before accepting any packet |
+| High | Phone Hub HTTP endpoints expose message history and installer assets to any peer allowed onto the tailnet | `/api/messages`, `/install.sh`, `/install.ps1` and `/bridge.py` remain without application-level caller authentication; the landing page now recommends downloading and inspecting installers rather than piping them directly to a shell | Require authenticated, authorized clients; replace shared tailnet reachability with device-scoped enrollment and signed downloads |
+| High | Model-generated actions execute through app orchestration | Side-effecting Jarvis actions are now blocked unless an explicit approval workflow is added; read/discovery actions remain available | Implement an operator approval inbox and policy gateway; do not weaken the current fail-closed guard |
 | High | Cleartext HTTP/WebSocket transport is enabled | `AndroidManifest.xml` sets `usesCleartextTraffic="true"`; the hub advertises `http://` and `ws://` endpoints | Move to authenticated TLS/WSS or a carefully scoped secure transport. Do not simply disable cleartext until all clients and endpoints have migrated |
-| High | Secrets may be stored in ordinary preferences and included in backups | Tailnet credential persistence and Android backup configuration need a focused review; manifest currently allows backup | Store secrets using Android Keystore-backed encryption; exclude secrets from backup and verify migration/rotation behavior |
+| Medium | Legacy Tailnet API keys may have existed in plaintext DataStore | New writes are AES-GCM encrypted using a non-exportable Android Keystore key; a one-time migration encrypts legacy values; the DataStore file is excluded from cloud backup and device transfer | Verify migration on physical devices and define recovery behavior when the app is restored without its Keystore key |
 | High | Model-generated actions execute through app orchestration | Jarvis action execution and remote-triggered automation need a central authorization policy | Add an action policy layer between model output and side effects; classify actions by risk and enforce approval/capability checks |
 | Medium | Automation schema advertises triggers/actions not all handled by the evaluator | Dynamic rule schema includes online/manual triggers and action types beyond the current message evaluator | Implement each combination or reject/mark unsupported combinations at creation time; never silently no-op |
-| Medium | Duplicate/replayed events are not consistently rejected before side effects | Wire messages need stable event identity and durable deduplication | Require event IDs, origin device IDs, monotonic sequence numbers, acknowledgements and bounded replay windows |
-| Medium | VPN detection can confuse any Android VPN with Tailscale connectivity | Tailscale monitor uses Android VPN state as part of its link-state decision | Report VPN active, Tailscale installed, Tailscale connected, peer reachable and authenticated bridge as separate facts |
-| Medium | Firestore parent deletion may leave message subcollections | Thread deletion is not a recursive Firestore delete | Delete child messages in bounded batches, then delete the parent; make the operation resumable and test large threads |
+| Medium | Duplicate/replayed events are not consistently rejected before side effects | Duplicate non-empty packet IDs are now suppressed in-process with a bounded cache; cache state is lost on process restart and sender identity is not authenticated | Persist event IDs, add origin device IDs, monotonic sequence numbers, acknowledgements and replay windows |
+| Low | Generic VPN state previously appeared as Tailscale connectivity | The link-state field now requires a Tailscale IPv4 or IPv6 address; generic VPN presence alone no longer reports Tailscale online | Add explicit separate UI fields for generic VPN, Tailscale, peer reachability and authenticated bridge state |
+| Low | Firestore parent deletion may leave message subcollections | Thread deletion now drains all message documents in repeated 200-document batches before deleting the parent | Add tests for large collections and partial failure/resume behavior |
 
 ## Immediate operating rules
 
 Until the protocol is hardened:
 
-1. Keep the Phone Hub limited to a private, trusted network. Do not port-forward its HTTP or WebSocket ports.
+1. Keep the Phone Hub on Tailscale. It now refuses to start without a Tailscale IPv4 address and binds both listeners to that address. Do not port-forward its HTTP or WebSocket ports.
 2. Do not assume Tailscale reachability is application authorization. Tailnet membership is a network boundary, not a Hermes device identity.
-3. Do not distribute installer URLs to untrusted users. The current scripts download and execute bridge code.
-4. Do not grant unattended nodes authority to change rules, blueprints, credentials, or execute arbitrary actions.
+3. Treat all tailnet peers as potentially untrusted until per-device authentication exists. Inspect installer scripts before running them; the landing page no longer recommends piping downloads directly to a shell.
+4. Remote patch blocks are now treated as proposals and never applied automatically. Jarvis side-effect actions are blocked until an explicit operator approval workflow exists.
 5. Treat presence names and device labels as display metadata, never as identity.
-6. Rotate any long-lived credentials that may have been exposed in logs, backups, or shared files.
+6. Tailnet API keys are now encrypted at rest with an Android Keystore key and excluded from backup. Rotate any credentials previously exposed in logs, backups, or shared files.
 
 ## Target device identity and authorization model
 
