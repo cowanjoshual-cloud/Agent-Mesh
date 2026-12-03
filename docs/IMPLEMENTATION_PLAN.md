@@ -18,7 +18,7 @@ This checklist is intentionally ordered by risk. Feature work that increases rem
 
 ## P1 - correct reliability defects
 
-- [x] Tailscale online state now requires a Tailscale IPv4 or IPv6 address, not merely any active Android VPN.
+- [x] Tailscale online state now requires a Tailscale IPv4/IPv6 address or a Tailscale MagicDNS domain, not merely any active Android VPN.
 - [x] Reject unsupported trigger/action combinations when creating or editing rules.
 - [x] Delete Firestore message subcollections before deleting a thread parent (now drains in 200-document batches).
 - [ ] Make large deletion resumable and test more than 200 messages.
@@ -35,7 +35,7 @@ This checklist is intentionally ordered by risk. Feature work that increases rem
 - Unsupported automation trigger/action combinations are rejected by the app's rule-save path.
 - Tailnet API keys are encrypted with AES-GCM using a non-exportable Android Keystore key; legacy plaintext values are migrated asynchronously.
 - The Tailnet DataStore file is excluded from Android cloud backup and device transfer.
-- Tailscale online state no longer treats an unrelated Android VPN as a Tailscale connection.
+- Tailscale online state now requires a tailnet address or MagicDNS domain and no longer treats an unrelated Android VPN as a Tailscale connection.
 - Duplicate packets with IDs are suppressed in-process using a bounded cache; replay protection is not durable across restarts.
 - Repository coroutine failures are logged rather than silently discarded.
 - Thread deletion drains all message documents in repeated batches of 200 before deleting the parent.
