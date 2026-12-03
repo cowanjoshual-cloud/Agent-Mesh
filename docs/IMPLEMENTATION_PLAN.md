@@ -5,16 +5,16 @@ This checklist is intentionally ordered by risk. Feature work that increases rem
 ## P0 - protect the current prototype
 
 - [x] Stop exposing the Phone Hub on wildcard interfaces: both listeners now bind only to the detected Tailscale IPv4 address and fail closed if unavailable. Per-device authentication remains open.
-- [ ] Define authenticated node enrollment and revocation.
-- [ ] Add authenticated WebSocket handshake before accepting packets.
-- [ ] Authenticate and authorize HTTP history and installer endpoints.
-- [ ] Replace nickname-based identity with stable device identity.
-- [ ] Add packet schema versioning, signatures, unique event IDs and replay rejection.
+- [ ] Implement P920-owned, operator-approved device enrollment, durable registry and revocation (protocol decision recorded in ADR-005).
+- [ ] Implement versioned challenge-response authentication with device-key proof before accepting WebSocket packets.
+- [ ] Authenticate and authorize HTTP history and bootstrap endpoints; remove unauthenticated installer/script disclosure.
+- [ ] Bind packet sender identity and permissions to the authenticated stable device ID, not nickname fields.
+- [ ] Add versioned signed event envelopes, per-device sequence numbers, unique event IDs and durable replay rejection.
 - [x] Stop automatic remote patch application; incoming patches are announced as proposals and left unapplied. A dedicated approval inbox remains open.
 - [x] Fail closed on model-generated message, thread, rule, widget, relay and blueprint side effects until approval exists. A reusable policy gateway and approval UI remain open.
 - [x] Encrypt Tailnet API credentials with AES-GCM and a non-exportable Android Keystore key; migrate legacy plaintext values on startup.
 - [x] Exclude the Tailnet DataStore file from cloud backup and device transfer. Physical-device migration/recovery testing remains open.
-- [ ] Migrate HTTP/WebSocket transport to authenticated TLS/WSS or document and enforce an equivalent secure transport boundary.
+- [ ] Migrate HTTP/WebSocket transport to authenticated HTTPS/WSS with server identity validation and no insecure downgrade.
 
 ## P1 - correct reliability defects
 
@@ -45,7 +45,7 @@ This checklist is intentionally ordered by risk. Feature work that increases rem
 - Firestore security-rule tests run in a dedicated CI job using the Firestore emulator, including unsupported automation combinations and safe handling of disabled legacy rules. The test toolchain is pinned in `package.json`, resolved transitives are locked in `package-lock.json`, and CI uses `npm ci` on Node 24.12+.
 - Successful GitHub Actions Android builds publish the debug APK as a seven-day artifact for installation and emulator/physical-device testing.
 
-The branch passed Android unit tests and debug APK assembly on GitHub Actions run #54 at commit `f51131f` (JDK 21, Robolectric SDK 36, CI-only Firebase placeholder and throwaway debug signing key). Physical-device and production Firebase sign-in testing remain outstanding.
+The hardening branch passed Android unit tests/debug APK assembly and Firestore rules tests on GitHub Actions run #73 at commit `b9105fc` (JDK 21, Robolectric SDK 36, CI-only Firebase placeholder and throwaway debug signing key). Later branch commits still require their own CI verification. Physical-device and production Firebase sign-in testing remain outstanding.
 
 ## P2 - coordination foundations
 
