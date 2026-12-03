@@ -40,6 +40,7 @@ This checklist is intentionally ordered by risk. Feature work that increases rem
 - Repository coroutine failures are logged rather than silently discarded.
 - Thread deletion drains all message documents in repeated batches of 200 before deleting the parent.
 - GitHub Actions now use Node 24-compatible releases of checkout, setup-java and Gradle actions; Gradle caching stays on the open-source basic provider.
+- Firestore security-rule tests run in a dedicated CI job using the Firestore emulator, including unsupported automation combinations and safe handling of disabled legacy rules.
 
 The branch passed Android unit tests and debug APK assembly on GitHub Actions run #54 at commit `f51131f` (JDK 21, Robolectric SDK 36, CI-only Firebase placeholder and throwaway debug signing key). Physical-device and production Firebase sign-in testing remain outstanding.
 

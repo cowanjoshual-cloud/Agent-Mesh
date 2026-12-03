@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: android-ci-${{ github.workflow }}-${{ github.ref }}
+  group: android-ci-${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: true
 
 jobs:
@@ -93,3 +93,24 @@ jobs:
 
       - name: Assemble debug APK
         run: ./gradlew --no-daemon assembleDebug
+
+
+  firestore-rules:
+    name: Firestore rules tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
+      - name: Install Firestore test dependencies
+        run: npm install --no-save --package-lock=false --no-audit --no-fund @firebase/rules-unit-testing@6.0.0 firebase@13.0.0 firebase-tools@15.38.0
+
+      - name: Run Firestore rules tests
+        run: npx --no-install firebase emulators:exec --only firestore --project demo-no-project "npm run test:firestore"
