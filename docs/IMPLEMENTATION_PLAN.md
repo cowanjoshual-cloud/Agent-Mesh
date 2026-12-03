@@ -20,12 +20,19 @@ This checklist is intentionally ordered by risk. Feature work that increases rem
 
 - [ ] Distinguish generic Android VPN state from actual Tailscale state.
 - [ ] Make unsupported automation triggers/actions impossible to enable, or implement them.
-- [ ] Delete Firestore message subcollections before deleting a thread parent.
+- [x] Delete Firestore message subcollections before deleting a thread parent (now drains in 200-document batches).
 - [ ] Make large deletion resumable and test more than 200 messages.
 - [ ] Persist event IDs and reject duplicate delivery before rules, relay or actions execute.
 - [ ] Define background-service ownership of transport start/stop and process restart recovery.
-- [ ] Replace silent coroutine exception handling with structured logs and visible diagnostics.
+- [x] Replace silent repository coroutine exception handling with Android error logging; visible diagnostics remain open.
 - [ ] Add reconnect, network-switch, process-death and duplicate-delivery tests.
+
+## Changes already made in this branch
+
+- Repository-level uncaught coroutine failures are no longer silently discarded; they are written to Android error logs.
+- Thread deletion now drains all message documents in bounded batches before deleting the parent document, instead of stopping after the first 200 messages.
+
+These source changes have not yet been compiled or exercised against Firebase. CI and runtime tests remain required.
 
 ## P2 - coordination foundations
 
