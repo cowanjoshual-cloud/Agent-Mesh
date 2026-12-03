@@ -205,7 +205,9 @@ class TailscaleMonitor(private val context: Context) {
         }
 
         return TailscaleLinkState(
-            isVpnActive = vpnActive || ipv4 != null,
+            // This field represents a usable Tailscale tunnel, not any VPN app.
+            // A generic VPN must not be reported as a connected tailnet.
+            isVpnActive = ipv4 != null || ipv6 != null,
             tailscaleIpv4 = ipv4,
             tailscaleIpv6 = ipv6,
             interfaceName = ifaceName,
