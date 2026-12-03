@@ -1,5 +1,6 @@
 package com.example.data
 
+import android.util.Log
 import com.example.data.local.AgentSlotEntity
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.HermesDatabase
@@ -61,7 +62,9 @@ class HermesMeshRepository(
     val tailscaleMonitor: TailscaleMonitor
 ) {
     private val scope = CoroutineScope(
-        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> }
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, throwable ->
+            Log.e(TAG, "Uncaught repository coroutine exception", throwable)
+        }
     )
     private val slotDao = database.agentSlotDao()
     private val messageDao = database.chatMessageDao()
