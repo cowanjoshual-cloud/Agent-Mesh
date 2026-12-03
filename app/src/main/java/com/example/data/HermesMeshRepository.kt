@@ -125,6 +125,9 @@ class HermesMeshRepository(
 
     private val discoveredApis = ConcurrentHashMap<String, DiscoveredHermesApi>()
     private val workingTimeoutJobs = mutableMapOf<Int, Job>()
+    // In-process duplicate suppression. Durable replay protection still requires
+    // a persisted event journal and authenticated origin identity.
+    private val seenIncomingPacketIds = ConcurrentHashMap<String, Long>()
     private var periodicPingJob: Job? = null
     private var lastStartedMode: ConnectionMode? = null
     private var lastStartedHost: String? = null
@@ -867,6 +870,15 @@ class HermesMeshRepository(
     }
 
     private fun handleIncomingPacket(packet: WirePacket, fromLocalSend: Boolean) {
+        val packetId = packet.id?.trim()?.takeIf { it.isNotEmpty() }
+        if (packetId != null) {
+            val now = System.currentTimeMillis()
+            if (seenIncomingPacketIds.putIfAbsent(packetId, now) != null) return
+            if (seenIncomingPacketIds.size > 4096) {
+                val cutoff = now - 30 * 60 * 1000L
+                seenIncomingPacketIds.entries.removeIf { it.value < cutoff }
+            }
+        }
         val type = packet.type?.lowercase()
 
         when (type) {
