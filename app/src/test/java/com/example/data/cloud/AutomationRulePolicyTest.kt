@@ -71,14 +71,22 @@ class AutomationRulePolicyTest {
     }
 
     @Test
-    fun unknownValuesAreRejectedEvenWhenDisabled() {
+    fun unknownValuesAreRejectedWhenEnabledButMayRemainDisabledForMigration() {
+        assertNull(
+            AutomationRulePolicy.validationError(
+                triggerType = "ON_UNKNOWN",
+                triggerFilter = "",
+                actionType = "FUTURE_ACTION",
+                enabled = false
+            )
+        )
         assertEquals(
             "Unknown automation trigger: ON_UNKNOWN.",
             AutomationRulePolicy.validationError(
                 triggerType = "ON_UNKNOWN",
                 triggerFilter = "",
                 actionType = "FORWARD_TO_AGENT",
-                enabled = false
+                enabled = true
             )
         )
     }
