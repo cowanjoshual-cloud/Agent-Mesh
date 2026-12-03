@@ -94,6 +94,14 @@ jobs:
       - name: Assemble debug APK
         run: ./gradlew --no-daemon assembleDebug
 
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: hermes-mesh-debug-${{ github.sha }}
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 7
+
 
   firestore-rules:
     name: Firestore rules tests
