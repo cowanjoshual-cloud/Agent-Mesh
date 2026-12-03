@@ -22,7 +22,7 @@ This checklist is intentionally ordered by risk. Feature work that increases rem
 - [x] Reject unsupported trigger/action combinations when creating or editing rules.
 - [x] Delete Firestore message subcollections before deleting a thread parent (now drains in 200-document batches).
 - [ ] Make large deletion resumable and test more than 200 messages.
-- [ ] Persist event IDs and reject replay across process restarts. (In-process duplicate packet-ID suppression is implemented; no durable event journal yet.)
+- [x] Persist non-empty event IDs in Room and reject duplicate IDs across process restarts; retain tombstones for 30 days. This is deduplication only: origin identity is unauthenticated, packets without IDs are not covered, and pending work is not recoverable after a crash between recording and processing.
 - [ ] Define background-service ownership of transport start/stop and process restart recovery.
 - [x] Replace silent repository coroutine exception handling with Android error logging; visible diagnostics remain open.
 - [ ] Add reconnect, network-switch, process-death and duplicate-delivery tests.
@@ -36,11 +36,11 @@ This checklist is intentionally ordered by risk. Feature work that increases rem
 - Tailnet API keys are encrypted with AES-GCM using a non-exportable Android Keystore key; legacy plaintext values are migrated asynchronously.
 - The Tailnet DataStore file is excluded from Android cloud backup and device transfer.
 - Tailscale online state now requires a tailnet address or MagicDNS domain and no longer treats an unrelated Android VPN as a Tailscale connection.
-- Duplicate packets with IDs are suppressed in-process using a bounded cache; replay protection is not durable across restarts.
+- Duplicate packets with IDs are suppressed by a bounded in-process cache and a Room-backed 30-day tombstone table. This prevents ordinary duplicate delivery across restarts but is not cryptographic replay protection because sender identity is still unauthenticated.
 - Repository coroutine failures are logged rather than silently discarded.
 - Thread deletion drains all message documents in repeated batches of 200 before deleting the parent.
 
-The Kotlin source has not yet passed a complete build. CI initially failed on a missing repository log tag (now corrected) and absent production Firebase configuration (the workflow now generates a throwaway CI-only configuration). Re-run CI before treating this branch as build-verified.
+The branch passed Android unit tests and debug APK assembly on GitHub Actions run #50 at commit `48d3dc2` (JDK 21, Robolectric SDK 36, CI-only Firebase placeholder and throwaway debug signing key). The subsequent durable event-ID changes still require a fresh CI run. Physical-device and end-to-end testing remain outstanding.
 
 ## P2 - coordination foundations
 

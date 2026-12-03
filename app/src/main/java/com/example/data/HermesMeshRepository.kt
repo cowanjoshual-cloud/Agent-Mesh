@@ -4,6 +4,7 @@ import android.util.Log
 import com.example.data.local.AgentSlotEntity
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.HermesDatabase
+import com.example.data.local.ProcessedPacketEntity
 import com.example.data.prefs.TailnetPreferences
 import com.example.model.AgentRuntimeState
 import com.example.model.BootStepEvent
@@ -21,6 +22,7 @@ import com.example.network.PhoneHubServer
 import com.example.network.TailnetPeerProbe
 import com.example.network.TailscaleMonitor
 import com.example.network.TailscaleStatusEntry
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -70,6 +72,7 @@ class HermesMeshRepository(
     )
     private val slotDao = database.agentSlotDao()
     private val messageDao = database.chatMessageDao()
+    private val processedPacketDao = database.processedPacketDao()
 
     val settings: StateFlow<TailnetSettings> = preferences.settings.stateIn(
         scope = scope,
@@ -127,8 +130,8 @@ class HermesMeshRepository(
 
     private val discoveredApis = ConcurrentHashMap<String, DiscoveredHermesApi>()
     private val workingTimeoutJobs = mutableMapOf<Int, Job>()
-    // In-process duplicate suppression. Durable replay protection still requires
-    // a persisted event journal and authenticated origin identity.
+    // Fast in-process duplicate suppression complements the durable Room event-ID journal.
+    // This still does not authenticate the claimed sender or provide cryptographic replay protection.
     private val seenIncomingPacketIds = ConcurrentHashMap<String, Long>()
     private var periodicPingJob: Job? = null
     private var lastStartedMode: ConnectionMode? = null
@@ -876,14 +879,53 @@ class HermesMeshRepository(
 
     private fun handleIncomingPacket(packet: WirePacket, fromLocalSend: Boolean) {
         val packetId = packet.id?.trim()?.takeIf { it.isNotEmpty() }
-        if (packetId != null) {
-            val now = System.currentTimeMillis()
-            if (seenIncomingPacketIds.putIfAbsent(packetId, now) != null) return
-            if (seenIncomingPacketIds.size > 4096) {
-                val cutoff = now - 30 * 60 * 1000L
-                seenIncomingPacketIds.entries.removeIf { it.value < cutoff }
+        if (packetId != null && packetId.length > 128) {
+            Log.w(TAG, "Dropping packet with an oversized event ID")
+            return
+        }
+        if (packetId == null) {
+            handleIncomingPacketAccepted(packet, fromLocalSend)
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        if (seenIncomingPacketIds.putIfAbsent(packetId, now) != null) return
+        if (seenIncomingPacketIds.size > 4096) {
+            val cutoff = now - 30 * 60 * 1000L
+            seenIncomingPacketIds.entries.removeIf { it.value < cutoff }
+            while (seenIncomingPacketIds.size > 4096) {
+                val oldestCandidate = seenIncomingPacketIds.entries.minByOrNull { it.value } ?: break
+                seenIncomingPacketIds.remove(oldestCandidate.key, oldestCandidate.value)
             }
         }
+
+        scope.launch {
+            val inserted = try {
+                processedPacketDao.insertIfAbsent(
+                    ProcessedPacketEntity(eventId = packetId, processedAtMs = now)
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (t: Throwable) {
+                Log.e(TAG, "Could not persist packet ID; dropping packet to fail closed", t)
+                return@launch
+            }
+
+            if (inserted == -1L) return@launch
+
+            try {
+                processedPacketDao.pruneBefore(now - 30L * 24 * 60 * 60 * 1000)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (t: Throwable) {
+                Log.w(TAG, "Could not prune old packet IDs", t)
+            }
+
+            handleIncomingPacketAccepted(packet, fromLocalSend)
+        }
+    }
+
+    private fun handleIncomingPacketAccepted(packet: WirePacket, fromLocalSend: Boolean) {
         val type = packet.type?.lowercase()
 
         when (type) {
@@ -956,136 +998,3 @@ class HermesMeshRepository(
                     )
                 )
             }
-        }
-    }
-
-    private fun markSlotOnlineFromPresence(nickname: String, host: String?, deviceLabel: String?) {
-        val now = System.currentTimeMillis()
-        var slot = findSlotByNickname(nickname)
-        if (slot == null) {
-            val emptySlot = agentSlots.value.firstOrNull { !it.isConfigured }
-            if (emptySlot != null) {
-                val ipGuess = if (host != null && isIpOrTailscaleHost(host)) host else ""
-                val newEntity = AgentSlotEntity(
-                    slotIndex = emptySlot.slotIndex,
-                    nickname = nickname.take(32),
-                    tailscaleIp = ipGuess,
-                    modelName = emptySlot.modelName,
-                    colorIndex = emptySlot.colorIndex,
-                    lastSeenAt = now
-                )
-                slot = newEntity
-                scope.launch { slotDao.upsertSlot(newEntity) }
-            }
-        }
-        if (slot != null) {
-            _runtimeStates.update { map ->
-                val prev = map[slot.slotIndex] ?: AgentRuntimeState(slot.slotIndex)
-                map + (
-                    slot.slotIndex to prev.copy(
-                        isOnline = true,
-                        lastPingAt = now,
-                        pingSource = PingSource.WS_PRESENCE,
-                        lastSeenHost = deviceLabel?.takeIf { it.isNotBlank() } ?: host ?: prev.lastSeenHost
-                    )
-                )
-            }
-            scope.launch { slotDao.updateLastSeenByNickname(slot.nickname, now) }
-        } else {
-            _discoveredAgents.update { list ->
-                val filtered = list.filterNot { it.name.equals(nickname, ignoreCase = true) }
-                (listOf(
-                    DiscoveredAgent(
-                        name = nickname,
-                        host = host ?: "tailnet",
-                        lastSeenAt = now,
-                        deviceLabel = deviceLabel.orEmpty()
-                    )
-                ) + filtered).take(12)
-            }
-        }
-    }
-
-    private fun markSlotWorking(slotIndex: Int, promptPreview: String?) {
-        val now = System.currentTimeMillis()
-        _runtimeStates.update { map ->
-            val prev = map[slotIndex] ?: AgentRuntimeState(slotIndex)
-            map + (
-                slotIndex to prev.copy(
-                    isOnline = true,
-                    isWorking = true,
-                    workingStartedAt = now,
-                    activePromptPreview = promptPreview?.take(80)
-                )
-            )
-        }
-        workingTimeoutJobs.remove(slotIndex)?.cancel()
-        workingTimeoutJobs[slotIndex] = scope.launch {
-            delay(185_000L)
-            clearSlotWorking(slotIndex)
-        }
-    }
-
-    private fun clearSlotWorking(slotIndex: Int) {
-        workingTimeoutJobs.remove(slotIndex)?.cancel()
-        _runtimeStates.update { map ->
-            val prev = map[slotIndex] ?: AgentRuntimeState(slotIndex)
-            map + (
-                slotIndex to prev.copy(
-                    isWorking = false,
-                    workingStartedAt = null,
-                    activePromptPreview = null
-                )
-            )
-        }
-    }
-
-    private fun findSlotByNickname(nickname: String): AgentSlotEntity? =
-        agentSlots.value.firstOrNull {
-            it.nickname.isNotBlank() && it.nickname.equals(nickname, ignoreCase = true)
-        }
-
-    private fun packetToEntity(
-        packet: WirePacket,
-        operatorName: String,
-        fallbackId: String?
-    ): ChatMessageEntity? {
-        val sender = packet.sender?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val body = packet.body ?: return null
-        val tsMs = packet.ts?.let { if (it < 10_000_000_000L) it * 1000L else it }
-            ?: System.currentTimeMillis()
-        val msgType = when (packet.type?.lowercase()) {
-            "reply" -> MessageType.REPLY
-            "system" -> MessageType.SYSTEM
-            else -> MessageType.CHAT
-        }
-        val id = packet.id?.takeIf { it.isNotBlank() }
-            ?: fallbackId
-            ?: "${sender}_${tsMs}_${body.hashCode()}"
-        return ChatMessageEntity(
-            id = id,
-            sender = sender,
-            target = packet.target?.trim().orEmpty().ifBlank { "@all" },
-            body = body,
-            messageType = msgType.name,
-            timestampMs = tsMs,
-            isFromMe = sender.equals(operatorName, ignoreCase = true)
-        )
-    }
-
-    private fun isIpOrTailscaleHost(host: String): Boolean {
-        val ipv4Regex = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
-        return ipv4Regex.matches(host) || host.contains(".ts.net", ignoreCase = true)
-    }
-
-    private fun defaultEmptySlots(): List<AgentSlotEntity> =
-        (1..HermesDatabase.MAX_AGENT_SLOTS).map { slot ->
-            AgentSlotEntity(
-                slotIndex = slot,
-                nickname = "",
-                tailscaleIp = "",
-                modelName = "upstage/solar-mini4:free",
-                colorIndex = (slot - 1) % 7
-            )
-        }
-}
