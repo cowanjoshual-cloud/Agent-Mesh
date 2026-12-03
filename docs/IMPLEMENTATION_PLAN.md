@@ -31,6 +31,7 @@ This checklist is intentionally ordered by risk. Feature work that increases rem
 
 - Phone Hub refuses to bind without a detected Tailscale IPv4 address and binds HTTP and WebSocket listeners to that address rather than all interfaces.
 - In-app Linux/macOS and Windows bootstrap commands now download installer scripts for inspection instead of piping remote code directly to a shell.
+- Phone Hub HTTP responses now include defensive content-type, framing, referrer, cross-origin resource and content-security headers; this does not replace per-device authentication.
 - Remote `[MESH_PATCH]` content is no longer applied automatically.
 - Jarvis model plans cannot send messages, create threads/rules/widgets, alter relay state, or change the blueprint without a future operator approval workflow.
 - Automation rules share one supported-combination policy across the ViewModel and cloud repository; Firestore rules enforce it server-side. Unsupported legacy rules can remain disabled for safe migration but cannot be re-enabled.
