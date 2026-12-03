@@ -39,6 +39,7 @@ This checklist is intentionally ordered by risk. Feature work that increases rem
 - Duplicate packets with IDs are suppressed by a bounded in-process cache and a Room-backed 30-day tombstone table. This prevents ordinary duplicate delivery across restarts but is not cryptographic replay protection because sender identity is still unauthenticated.
 - Repository coroutine failures are logged rather than silently discarded.
 - Thread deletion drains all message documents in repeated batches of 200 before deleting the parent.
+- GitHub Actions now use Node 24-compatible releases of checkout, setup-java and Gradle actions; Gradle caching stays on the open-source basic provider.
 
 The branch passed Android unit tests and debug APK assembly on GitHub Actions run #54 at commit `f51131f` (JDK 21, Robolectric SDK 36, CI-only Firebase placeholder and throwaway debug signing key). Physical-device and production Firebase sign-in testing remain outstanding.
 
