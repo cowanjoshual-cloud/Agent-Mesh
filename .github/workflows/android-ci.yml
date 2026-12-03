@@ -118,7 +118,7 @@ jobs:
           node-version: "24"
 
       - name: Install Firestore test dependencies
-        run: npm install --no-package-lock --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
 
       - name: Run Firestore rules tests
         run: npm run test:firestore:emulator
