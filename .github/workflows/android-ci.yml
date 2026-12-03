@@ -39,6 +39,38 @@ jobs:
       - name: Make wrapper executable
         run: chmod +x ./gradlew
 
+      # The real Firebase config is intentionally not committed. Supply a
+      # throwaway config so CI can compile auth resources without production secrets.
+      - name: Provide placeholder Google Services config for CI
+        if: ${{ hashFiles('app/google-services.json') == '' }}
+        run: |
+          cat > app/google-services.json <<'EOF'
+          {
+            "project_info": {
+              "project_number": "000000000000",
+              "project_id": "hermes-mesh-ci",
+              "storage_bucket": "hermes-mesh-ci.appspot.com"
+            },
+            "client": [{
+              "client_info": {
+                "mobilesdk_app_id": "1:000000000000:android:0000000000000000",
+                "android_client_info": {
+                  "package_name": "com.aistudio.applet.qejzun"
+                }
+              },
+              "oauth_client": [{
+                "client_id": "000000000000-ci-placeholder.apps.googleusercontent.com",
+                "client_type": 3
+              }],
+              "api_key": [{ "current_key": "ci-placeholder-not-a-secret" }],
+              "services": {
+                "appinvite_service": { "other_platform_oauth_client": [] }
+              }
+            }],
+            "configuration_version": "1"
+          }
+          EOF
+
       - name: Run Android unit tests
         run: ./gradlew --no-daemon testDebugUnitTest
 
