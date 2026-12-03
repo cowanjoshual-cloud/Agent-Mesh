@@ -1040,9 +1040,9 @@ class MeshViewModel(
             ConnectionMode.CLIENT -> state.settings.hubHost.ifBlank { "<hub-tailscale-ip>" }
         }
         return if (windows) {
-            "irm http://$host:${state.settings.httpPort}/install.ps1 | iex"
+            "Invoke-WebRequest -Uri \"http://$host:${state.settings.httpPort}/install.ps1\" -OutFile .\\hermes-mesh-install.ps1"
         } else {
-            "curl -fsSL http://$host:${state.settings.httpPort}/install.sh | bash"
+            "curl -fsSL \"http://$host:${state.settings.httpPort}/install.sh\" -o hermes-mesh-install.sh"
         }
     }
 
