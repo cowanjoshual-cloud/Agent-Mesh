@@ -220,6 +220,11 @@ fun TailnetSheet(
                         .testTag("hub_host_input")
                 )
             } else {
+                Text(
+                    text = "Installer commands download scripts only. Inspect each file before running it.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
