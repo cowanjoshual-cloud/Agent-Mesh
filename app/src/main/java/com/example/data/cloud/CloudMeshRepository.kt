@@ -185,9 +185,16 @@ class CloudMeshRepository(
             val cleanId = sanitizeId(threadId)
             val threadRef = db.collection("users").document(uid).collection("threads").document(cleanId)
             docPath = threadRef.path
-            val msgs = threadRef.collection("messages").limit(200).get().await()
-            for (doc in msgs.documents) {
-                doc.reference.delete().await()
+            // Firestore does not cascade-delete subcollections when a parent document is removed.
+            // Drain the complete message collection in bounded batches before deleting the thread.
+            val messagesRef = threadRef.collection("messages")
+            while (true) {
+                val page = messagesRef.limit(200).get().await()
+                if (page.isEmpty) break
+
+                val batch = db.batch()
+                page.documents.forEach { document -> batch.delete(document.reference) }
+                batch.commit().await()
             }
             threadRef.delete().await()
             Result.success(Unit)
