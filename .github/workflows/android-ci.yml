@@ -74,5 +74,20 @@ jobs:
       - name: Run Android unit tests
         run: ./gradlew --no-daemon testDebugUnitTest
 
+      # The project intentionally references a local debug.keystore. Never commit a
+      # signing key just to make CI green; create an isolated throwaway key on the runner.
+      - name: Create CI-only debug keystore
+        if: ${{ hashFiles('debug.keystore') == '' }}
+        run: |
+          keytool -genkeypair -v \
+            -keystore debug.keystore \
+            -storepass android \
+            -alias androiddebugkey \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
       - name: Assemble debug APK
         run: ./gradlew --no-daemon assembleDebug
