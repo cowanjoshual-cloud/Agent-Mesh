@@ -41,7 +41,7 @@ This checklist is intentionally ordered by risk. Feature work that increases rem
 - Duplicate packets with IDs are suppressed by a bounded in-process cache and a Room-backed 30-day tombstone table. This prevents ordinary duplicate delivery across restarts but is not cryptographic replay protection because sender identity is still unauthenticated.
 - Repository coroutine failures are logged rather than silently discarded.
 - Thread deletion drains all message documents in repeated batches of 200 before deleting the parent.
-- GitHub Actions now use Node 24-compatible releases of checkout, setup-java and Gradle actions; Gradle caching stays on the open-source basic provider.
+- GitHub Actions now use Node 24-compatible releases of checkout, setup-java and Gradle actions; Gradle caching stays on the open-source basic provider. Android CI runs unit tests, debug APK assembly, Android lint and Firestore emulator rules tests.
 - Firestore security-rule tests run in a dedicated CI job using the Firestore emulator, including unsupported automation combinations and safe handling of disabled legacy rules. The test toolchain is pinned in `package.json`, resolved transitives are locked in `package-lock.json`, and CI uses `npm ci` on Node 24.12+.
 - Successful GitHub Actions Android builds publish the debug APK as a seven-day artifact for installation and emulator/physical-device testing.
 
