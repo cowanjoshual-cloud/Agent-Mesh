@@ -96,7 +96,7 @@ Keep the model separate from the authority to act. Model output becomes a propos
 - Is the action idempotent and reversible?
 - Has the event already been processed?
 
-Use the Observe / Propose / Execute / Admin permission levels described in [SECURITY.md](../SECURITY.md). Never infer permission from a prompt, a nickname, a presence packet or a model's confidence.
+Use the Observe / Propose / Execute / Admin permission levels described in [SECURITY.md](SECURITY.md). Never infer permission from a prompt, a nickname, a presence packet or a model's confidence.
 
 ### 6. Memory and provenance
 
@@ -172,12 +172,12 @@ The mobile UI should be a control surface for the coordinator, not the only plac
 - Scoped project memory and provenance.
 - Topology map and searchable task history.
 
-## Architectural decisions to settle before implementing Phase 1
+## Decisions already settled before implementing Phase 1
 
-1. Is P920 the only coordinator, or can another node take over with an explicit leader lease?
-2. Is Firebase optional synchronization, or is any app function allowed to require it?
-3. Which device is the enrollment authority, and how is recovery handled if it is lost?
-4. Which actions may each node execute without approval?
-5. What data may leave the local network, and which project/private-memory scopes may be synchronized?
+- P920 is the sole primary coordinator and enrollment authority. There is no automatic coordinator election or multi-master enrollment.
+- Firebase is synchronization infrastructure, not mesh authority; local P920 operation must continue when cloud services are unavailable.
+- Device enrollment is operator-approved and P920-owned. Device identity is a stable cryptographic key, not a nickname, hostname or IP address.
+- New nodes default to Observe. Execute and Admin scopes are explicit grants; high-impact actions require operator approval.
+- Private agent memory and local files are not shared by default. Project data leaves a device only under an explicit sharing scope.
 
-These decisions should be written down and versioned before the protocol is expanded.
+See [ADR-005](DECISIONS.md#adr-005-p920-owned-device-enrollment-and-cryptographic-identity) and [SECURITY.md](SECURITY.md) for the protocol and threat model.
