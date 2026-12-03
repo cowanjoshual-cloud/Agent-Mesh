@@ -998,3 +998,136 @@ class HermesMeshRepository(
                     )
                 )
             }
+        }
+    }
+
+    private fun markSlotOnlineFromPresence(nickname: String, host: String?, deviceLabel: String?) {
+        val now = System.currentTimeMillis()
+        var slot = findSlotByNickname(nickname)
+        if (slot == null) {
+            val emptySlot = agentSlots.value.firstOrNull { !it.isConfigured }
+            if (emptySlot != null) {
+                val ipGuess = if (host != null && isIpOrTailscaleHost(host)) host else ""
+                val newEntity = AgentSlotEntity(
+                    slotIndex = emptySlot.slotIndex,
+                    nickname = nickname.take(32),
+                    tailscaleIp = ipGuess,
+                    modelName = emptySlot.modelName,
+                    colorIndex = emptySlot.colorIndex,
+                    lastSeenAt = now
+                )
+                slot = newEntity
+                scope.launch { slotDao.upsertSlot(newEntity) }
+            }
+        }
+        if (slot != null) {
+            _runtimeStates.update { map ->
+                val prev = map[slot.slotIndex] ?: AgentRuntimeState(slot.slotIndex)
+                map + (
+                    slot.slotIndex to prev.copy(
+                        isOnline = true,
+                        lastPingAt = now,
+                        pingSource = PingSource.WS_PRESENCE,
+                        lastSeenHost = deviceLabel?.takeIf { it.isNotBlank() } ?: host ?: prev.lastSeenHost
+                    )
+                )
+            }
+            scope.launch { slotDao.updateLastSeenByNickname(slot.nickname, now) }
+        } else {
+            _discoveredAgents.update { list ->
+                val filtered = list.filterNot { it.name.equals(nickname, ignoreCase = true) }
+                (listOf(
+                    DiscoveredAgent(
+                        name = nickname,
+                        host = host ?: "tailnet",
+                        lastSeenAt = now,
+                        deviceLabel = deviceLabel.orEmpty()
+                    )
+                ) + filtered).take(12)
+            }
+        }
+    }
+
+    private fun markSlotWorking(slotIndex: Int, promptPreview: String?) {
+        val now = System.currentTimeMillis()
+        _runtimeStates.update { map ->
+            val prev = map[slotIndex] ?: AgentRuntimeState(slotIndex)
+            map + (
+                slotIndex to prev.copy(
+                    isOnline = true,
+                    isWorking = true,
+                    workingStartedAt = now,
+                    activePromptPreview = promptPreview?.take(80)
+                )
+            )
+        }
+        workingTimeoutJobs.remove(slotIndex)?.cancel()
+        workingTimeoutJobs[slotIndex] = scope.launch {
+            delay(185_000L)
+            clearSlotWorking(slotIndex)
+        }
+    }
+
+    private fun clearSlotWorking(slotIndex: Int) {
+        workingTimeoutJobs.remove(slotIndex)?.cancel()
+        _runtimeStates.update { map ->
+            val prev = map[slotIndex] ?: AgentRuntimeState(slotIndex)
+            map + (
+                slotIndex to prev.copy(
+                    isWorking = false,
+                    workingStartedAt = null,
+                    activePromptPreview = null
+                )
+            )
+        }
+    }
+
+    private fun findSlotByNickname(nickname: String): AgentSlotEntity? =
+        agentSlots.value.firstOrNull {
+            it.nickname.isNotBlank() && it.nickname.equals(nickname, ignoreCase = true)
+        }
+
+    private fun packetToEntity(
+        packet: WirePacket,
+        operatorName: String,
+        fallbackId: String?
+    ): ChatMessageEntity? {
+        val sender = packet.sender?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val body = packet.body ?: return null
+        val tsMs = packet.ts?.let { if (it < 10_000_000_000L) it * 1000L else it }
+            ?: System.currentTimeMillis()
+        val msgType = when (packet.type?.lowercase()) {
+            "reply" -> MessageType.REPLY
+            "system" -> MessageType.SYSTEM
+            else -> MessageType.CHAT
+        }
+        val id = packet.id?.takeIf { it.isNotBlank() }
+            ?: fallbackId
+            ?: "${sender}_${tsMs}_${body.hashCode()}"
+        return ChatMessageEntity(
+            id = id,
+            sender = sender,
+            target = packet.target?.trim().orEmpty().ifBlank { "@all" },
+            body = body,
+            messageType = msgType.name,
+            timestampMs = tsMs,
+            isFromMe = sender.equals(operatorName, ignoreCase = true)
+        )
+    }
+
+    private fun isIpOrTailscaleHost(host: String): Boolean {
+        val ipv4Regex = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
+        return ipv4Regex.matches(host) || host.contains(".ts.net", ignoreCase = true)
+    }
+
+    private fun defaultEmptySlots(): List<AgentSlotEntity> =
+        (1..HermesDatabase.MAX_AGENT_SLOTS).map { slot ->
+            AgentSlotEntity(
+                slotIndex = slot,
+                nickname = "",
+                tailscaleIp = "",
+                modelName = "upstage/solar-mini4:free",
+                colorIndex = (slot - 1) % 7
+            )
+        }
+}
