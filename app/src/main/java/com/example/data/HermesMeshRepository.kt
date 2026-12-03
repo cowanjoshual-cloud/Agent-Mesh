@@ -582,10 +582,13 @@ class HermesMeshRepository(
             }
 
             ConnectionMode.PHONE_HUB -> {
+                // Refresh before binding: the hub must bind to the actual Tailscale
+                // address and must never fall back to a wildcard interface.
+                tailscaleMonitor.refresh()
                 phoneHubServer.start(
                     httpPort = cfg.httpPort,
                     wsPort = cfg.wsPort,
-                    tailscaleIp = tailscaleLink.value.tailscaleIpv4
+                    tailscaleIp = tailscaleMonitor.linkState.value.tailscaleIpv4
                 )
             }
         }
