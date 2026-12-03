@@ -24,7 +24,7 @@ Until the protocol is hardened:
 
 1. Keep the Phone Hub on Tailscale. It now refuses to start without a Tailscale IPv4 address and binds both listeners to that address. Do not port-forward its HTTP or WebSocket ports.
 2. Do not assume Tailscale reachability is application authorization. Tailnet membership is a network boundary, not a Hermes device identity.
-3. Treat all tailnet peers as potentially untrusted until per-device authentication exists. Inspect installer scripts before running them; the landing page no longer recommends piping downloads directly to a shell.
+3. Treat all tailnet peers as potentially untrusted until per-device authentication exists. Inspect installer scripts before running them; both the hub landing page and in-app bootstrap commands download scripts without executing them. Never pipe a remote installer directly into a shell.
 4. Remote patch blocks are now treated as proposals and never applied automatically. Jarvis side-effect actions are blocked until an explicit operator approval workflow exists.
 5. Treat presence names and device labels as display metadata, never as identity.
 6. Tailnet API keys are now encrypted at rest with an Android Keystore key and excluded from backup. Rotate any credentials previously exposed in logs, backups, or shared files.
