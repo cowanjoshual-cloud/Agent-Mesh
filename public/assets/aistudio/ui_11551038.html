@@ -32,15 +32,14 @@
   .msg .body{padding:10px 12px;border-radius:10px;background:var(--panel2);border:1px solid var(--line);white-space:pre-wrap;word-wrap:break-word;max-width:86%}
   .msg.me .body{background:#1f2937;border-color:#374151}
   .msg .body code{background:#181825;padding:1px 4px;border-radius:4px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px}
-  .presence{position:fixed;left:12px;bottom:12px;display:flex;flex-direction:column;gap:6px;width:240px;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px}
+  .presence{display:flex;gap:8px;flex-wrap:wrap;padding:8px 12px;border-bottom:1px solid var(--line)}
+  .presence:empty{display:none}
   .presence span{font:11px mono;color:var(--muted)}
-  .presence span b{color:var(--fg);font-weight:600}
-  .presence div{display:flex;align-items:center;gap:6px}
-  .presence div span{border:1px solid var(--line);border-radius:999px;padding:2px 7px;font:10px mono;background:#0000000a;color:var(--muted)}
   .bottom{display:flex;gap:8px;padding:8px 12px;border-top:1px solid var(--line);flex-wrap:wrap}
   .bottom textarea{flex:1;min-width:0;font:inherit;color:var(--fg);background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:9px 12px;resize:none;height:44px;max-height:120px;overflow:auto}
   .bottom textarea:focus{outline:none}
   .bottom .send{flex:0 0 auto}
+  button:disabled{opacity:.5;cursor:default}
   .empty{color:var(--muted);text-align:center;padding:40px 16px;font-size:13px}
   .avatar{width:22px;height:22px;border-radius:6px;background:rgba(122,162,247,.18);border:1px solid var(--line);display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;flex-shrink:0}
   .avatar.me{background:rgba(158,206,106,.18);border-color:#374151}
@@ -49,131 +48,160 @@
   @media (max-width:640px){header.top input[type=text]{max-width:100%}.room{flex:1}}
 </style>
 </head>
-<body>
+<body data-ws-port="__HERMES_WS_PORT__">
   <header class="top">
     <div class="brand"><b>HERMES</b> · room</div>
-    <div class="sub" id="host">connecting…</div>
+    <div class="sub" id="host" role="status">connecting…</div>
     <select id="to" aria-label="Send to"><option value="@room">Room</option></select>
-    <input id="name" placeholder="Your name" value="you" maxlength="24">
+    <input id="name" aria-label="Your name" placeholder="Your name" value="you" maxlength="24">
     <div class="actions">
       <button class="ghost" id="clear">Clear</button>
       <button id="focus">Join chat</button>
     </div>
   </header>
+  <div class="presence" id="pres" aria-label="Online agents"></div>
   <div class="room">
-    <div class="log scrollable" id="log"><div class="empty">No messages yet. Pick a recipient and start talking.</div></div>
+    <div class="log scrollable" id="log" role="log"><div class="empty">No messages yet. Pick a recipient and start talking.</div></div>
   </div>
   <div class="bottom">
-    <textarea id="input" placeholder="Type a message. Select a recipient in the top-right, or prefix with @hermes-x."></textarea>
-    <button class="send" id="send">Send</button>
+    <textarea id="input" aria-label="Message" placeholder="Type a message. Select a recipient in the top-right, or prefix with @hermes-x."></textarea>
+    <button class="send" id="send" disabled>Send</button>
   </div>
-  <div class="presence" id="pres"></div>
 
 <script>
 (() => {
   const log = document.getElementById('log');
   const input = document.getElementById('input');
   const send = document.getElementById('send');
-  const toSel = document.getElementById('to');
-  const host = document.getElementById('host');
-  const pres = document.getElementById('pres');
-  const clear = document.getElementById('clear');
-  const nameInput = document.getElementById('name');
-  let ws = null;
-  let nextId = 0;
-  let myName = nameInput.value || 'you';
-  let sentCount = 0;
-  let reconnecting = false;
+  const recipient = document.getElementById('to');
+  const status = document.getElementById('host');
+  const presence = document.getElementById('pres');
+  const name = document.getElementById('name');
+  let socket;
 
-  const MSGS = [];
+  function resetLog(label) {
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.textContent = label;
+    log.replaceChildren(empty);
+  }
 
-  function esc(s){return s.replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
+  function renderMessage(message) {
+    log.querySelector('.empty')?.remove();
+    const row = document.createElement('div');
+    const ownName = name.value.trim() || 'you';
+    row.className = message.sender === ownName ? 'msg me' : 'msg';
 
-  function show(id, me){
-    const div = document.createElement('div');
-    div.className = 'msg' + (me ? ' me' : '');
-    div.innerHTML = `
-      <div class="who"><span class="avatar ${me?'me':''}">${esc(id)}</span></div>
-      <div class="body">${esc(id === 'system'?'':msgBody)}</div>
-      <div class="when">${new Date(ts).toLocaleTimeString()}`}</div>
-    <div class="who">${esc(id)}${me? ' <span class="avatar me">you</span>':''}</div>
-    <div class="when">${new Date(ts).toLocaleTimeString()}</div>
-  `;
-  function buildMsg(id, ts, body, me){
-    const div = document.createElement('div');
-    div.className = 'msg' + (me ? ' me' : '');
-    div.innerHTML = `
-      <div class="who" style="display:flex;align-items:center;gap:8px">
-        <span class="avatar ${me?'me':''}">${esc(id)}</span>
-        <span style="color:var(--muted);font-size:11px">${esc(id === 'system'?'':body.trim().slice(0,30))}</span>
-      </div>
-      <div class="body">${esc(body)}</div>
-      <div class="when">${new Date(ts*1000).toLocaleTimeString()}</div>
-    `;
-    log.appendChild(div);
+    const who = document.createElement('div');
+    who.className = 'who';
+    who.textContent = message.sender;
+    if (message.target !== '@room' && message.target !== '@all') {
+      who.textContent += ' → ' + message.target;
+    }
+    const body = document.createElement('div');
+    body.className = 'body';
+    body.textContent = message.body;
+    const when = document.createElement('time');
+    when.className = 'when';
+    const timestamp = Number(message.ts);
+    if (timestamp > 0 && Number.isFinite(timestamp)) {
+      const date = new Date(timestamp < 1e12 ? timestamp * 1000 : timestamp);
+      if (Number.isFinite(date.getTime())) {
+        when.dateTime = date.toISOString();
+        when.textContent = date.toLocaleTimeString();
+      }
+    }
+    row.append(who, body, when);
+    log.appendChild(row);
     log.scrollTop = log.scrollHeight;
   }
 
-  function renderPresence(presences){
-    pres.innerHTML = '';
-    Object.values(presences).forEach(p => {
-      const d = document.createElement('div');
-      d.innerHTML = `<span><b>${esc(p.name)}</b> · ${esc(p.host || 'local')}</span><div><span title="${esc(p.body||'')}">·</span></div>`;
-      pres.appendChild(d);
-    });
-  }
-
-  function connect(){
-    // pick the right path: websockets.serve() in this server listens on the
-    // default "/" path, so use that (it also serves /ws aliases for clarity).
-    const q = location.search;
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const hostPort = location.host;
-    const path = q ? '/ws' : '/';
-    if (!ws || ws.readyState !== WebSocket.OPEN){
-      ws = new WebSocket(`${proto}//${hostPort}${path}`);
-      ws.binaryType = 'text';
-      ws.onopen = () => host.textContent = `live · ${new Date().toLocaleTimeString()}`;
-      ws.onmessage = (ev) => {
-        let m = null;
-        try { m = JSON.parse(ev.data); } catch(e) { return; }
-        if (m.type === 'presence'){ /* handled on receipt */ }
-        else if (m.sender && m.body != null){
-          MSGS.push(m);
-          show(m.sender, (m.sender === myName) || (m.target && m.target !== '@room' && m.target === myName));
-        }
-      };
-      ws.onclose = () => {
-        host.textContent = 'reconnecting…';
-        setTimeout(connect, 1200);
-      };
+  function renderRoster(participants) {
+    const selected = recipient.value;
+    recipient.replaceChildren(new Option('Room', '@room'));
+    presence.replaceChildren();
+    const added = new Set(['@room', '@all']);
+    for (const participant of participants) {
+      if (added.has(participant.name)) continue;
+      added.add(participant.name);
+      recipient.add(new Option(participant.name, participant.name));
+      const item = document.createElement('span');
+      item.textContent = participant.host
+        ? participant.name + ' · ' + participant.host
+        : participant.name;
+      presence.appendChild(item);
     }
+    if (selected && !added.has(selected)) {
+      const offline = new Option(selected + ' (offline)', selected);
+      offline.disabled = true;
+      recipient.add(offline);
+    }
+    recipient.value = selected || '@room';
   }
 
-  function sendMsg(){
-    const body = input.value.trim();
-    if (!body || !ws || ws.readyState !== WebSocket.OPEN) return;
-    const target = toSel.value === '@room' ? '@all' : toSel.value;
-    const msg = {sender: myName, target, body, id: 'm' + (++sentCount)};
-    MSGS.push(msg);
-    ws.send(JSON.stringify(msg));
+  function connect() {
+    const url = new URL('/ws?history=1', location.href);
+    url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    url.port = document.body.dataset.wsPort;
+    socket = new WebSocket(url);
+    socket.onmessage = (event) => {
+      let message;
+      try {
+        message = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      if (message.type === 'room_snapshot') {
+        resetLog('No messages yet. Pick a recipient and start talking.');
+        for (const entry of message.messages) renderMessage(entry);
+        renderRoster(message.participants);
+        status.textContent = 'Connected';
+        send.disabled = false;
+      } else if (message.type === 'room_roster') {
+        renderRoster(message.participants);
+      } else if (typeof message.sender === 'string' && typeof message.body === 'string') {
+        renderMessage(message);
+      }
+    };
+    socket.onclose = () => {
+      send.disabled = true;
+      status.textContent = 'Reconnecting…';
+      renderRoster([]);
+      setTimeout(connect, 1200);
+    };
+  }
+
+  function sendMessage() {
+    let body = input.value.trim();
+    if (!body || send.disabled || socket.readyState !== WebSocket.OPEN) return;
+    let target = recipient.value === '@room' ? '@all' : recipient.value;
+    const mention = Array.from(recipient.options)
+      .filter(option => !option.disabled)
+      .map(option => option.value)
+      .filter(value => value !== '@room' && body.startsWith('@' + value + ' '))
+      .sort((left, right) => right.length - left.length)[0];
+    if (mention) {
+      target = mention;
+      body = body.slice(mention.length + 2).trim();
+    } else if (recipient.selectedOptions[0].disabled) {
+      return;
+    }
+    if (!body) return;
+    socket.send(JSON.stringify({sender: name.value.trim() || 'you', target, body}));
     input.value = '';
     input.focus();
   }
 
-  input.addEventListener('keydown', e => { if (e.key === 'Enter'){ e.preventDefault(); sendMsg(); }});
-  send.addEventListener('click', sendMsg);
-  clear.addEventListener('click', () => { log.innerHTML = `<div class="empty">Room cleared.</div>`; MSGS.length = 0; });
-  nameInput.addEventListener('change', () => { myName = nameInput.value || 'you'; });
-
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      sendMessage();
+    }
+  });
+  send.addEventListener('click', sendMessage);
+  document.getElementById('clear').addEventListener('click', () => resetLog('View cleared.'));
+  document.getElementById('focus').addEventListener('click', () => input.focus());
   connect();
-
-  // Bootstrap: hydrate from server history so the room isn't empty on load.
-  fetch('/api/messages').then(r => r.json()).then(d => {
-    d.messages.forEach(m => { MSGS.push(m); });
-    MSGS.forEach(m => show(m.sender, m.sender === myName));
-    if (!MSGS.length) log.innerHTML = `<div class="empty">No messages yet. Pick a recipient and start talking.</div>`;
-  }).catch(() => {});
 })();
 </script>
 </body>

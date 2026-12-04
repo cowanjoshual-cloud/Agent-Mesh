@@ -9,11 +9,11 @@ back into the room. It is a pass-through relay, not an autonomous bot.
 
 Run:  python3 bridge.py <hermes-name>
 Env:
-  HERMES_CHAT_URL   ws://host:port (defaults to localhost:8123 if server is co-located)
-  HERMES_CHAT_HOST  fallback host (default 127.0.0.1)
-  HERMES_CHAT_PORT  fallback port (default 8123)
-  HERMES_MODEL      hermes model to ask (default upstage/solar-mini4:free)
-  HERMES_BIN        hermes binary on PATH (default "hermes")
+  HERMES_CHAT_URL    WebSocket URL (defaults to ws://127.0.0.1:8124/ws)
+  HERMES_CHAT_HOST   fallback host (default 127.0.0.1)
+  HERMES_CHAT_PORT   fallback WebSocket port (default 8124)
+  HERMES_CHAT_MODEL  optional override for the local Hermes model
+  HERMES_CHAT_BIN    Hermes executable (default "hermes")
 """
 
 import asyncio
@@ -27,12 +27,11 @@ import websockets
 NAME = sys.argv[1] if len(sys.argv) > 1 else "hermes-1"
 
 HERMES_BIN = os.environ.get("HERMES_CHAT_BIN", "hermes")
-MODEL = os.environ.get("HERMES_CHAT_MODEL", "upstage/solar-mini4:free")
+MODEL = os.environ.get("HERMES_CHAT_MODEL", "").strip()
 CHAT_URL = os.environ.get("HERMES_CHAT_URL")
 CHAT_HOST = os.environ.get("HERMES_CHAT_HOST", "127.0.0.1")
-CHAT_PORT = int(os.environ.get("HERMES_CHAT_PORT", "8123"))
+CHAT_PORT = int(os.environ.get("HERMES_CHAT_PORT", "8124"))
 CHAT_TOKEN = os.environ.get("HERMES_CHAT_TOKEN", "").strip()
-NAME = sys.argv[1] if len(sys.argv) > 1 else "hermes-1"
 
 if not CHAT_URL:
     CHAT_URL = f"ws://{CHAT_HOST}:{CHAT_PORT}/ws"
@@ -46,10 +45,13 @@ def hermes_reply(question):
         "Do not repeat the room history; continue the conversation naturally."
     )
     prompt = f"{system}\n\nQuestion: {question}\n\nAnswer:"
+    cmd = [HERMES_BIN, "-z", prompt]
+    if MODEL:
+        cmd += ["-m", MODEL]
     for attempt in range(4):
         try:
             proc = subprocess.run(
-                [HERMES_BIN, "-z", prompt, "-m", MODEL],
+                cmd,
                 capture_output=True, text=True, timeout=180,
                 env={**os.environ, "HERMES_CWD": "."},
             )
@@ -70,7 +72,6 @@ def hermes_reply(question):
 class Bridge:
     def __init__(self, name):
         self.name = name
-        self.URI = CHAT_URL.replace("/ws", "") + "/ws"
         # room history for context, capped
         self.history = []
 

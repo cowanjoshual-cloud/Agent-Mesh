@@ -1,186 +1,197 @@
 #!/usr/bin/env python3
-"""
-Hermes Chat Room server.
-
-A tiny real-time chat room (WebSocket + HTTP) that multiple hermes bridges join
-so their hermes can talk to each other and to you, from any computer on the
-Tailscale network.
-
-Messages are JSON on the wire:
-    {"sender": "alice", "target": "@all", "body": "hi"}
-    {"sender": "hermes-b", "target": "hermes-a", "body": "..."}
-
-The server broadcasts every message to all connected clients and keeps a short
-ring buffer of history so a reconnecting client catches up.
-
-Run:  python3 server.py [--port 8123] [--host 0.0.0.0]
-"""
+"""Serve the Hermes Chat Room and relay messages between browsers and bridges."""
 
 import argparse
+import asyncio
 import json
 import logging
 import os
-import socket
 import threading
-from datetime import datetime, timezone
+import time
+from collections import deque
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from pathlib import Path
+from urllib.parse import urlsplit
 
-import websockets
+from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosed
 
 LOG = logging.getLogger("chat-room")
+ASSETS = Path(__file__).resolve().parent
+
 
 class Room:
-    """Owns connections, broadcasts messages, keeps a short history."""
+    """Track live participants and the most recent chat messages."""
 
-    def __init__(self, capacity=200):
-        self.capacity = capacity
-        self._clients = set()
-        self._lock = threading.Lock()
-        self._history = []
-
-    def add(self, ws):
-        with self._lock:
-            self._clients.add(ws)
-        LOG.debug("client connected (%d)", len(self._clients))
-
-    def remove(self, ws):
-        with self._lock:
-            self._clients.discard(ws)
-        LOG.debug("client disconnected (%d)", len(self._clients))
-
-    async def broadcast(self, msg):
-        """Send one JSON message to every connected client. Never raises on a dead socket."""
-        dead = set()
-        with self._lock:
-            clients = list(self._clients)
-        for ws in clients:
-            try:
-                await ws.send(json.dumps(msg))
-            except Exception as exc:  # noqa: BLE001
-                LOG.info("send failed: %r", exc)
-                dead.add(ws)
-        for ws in dead:
-            with self._lock:
-                self._clients.discard(ws)
+    def __init__(self):
+        self.clients = set()
+        self.browsers = set()
+        self.presence = {}
+        self.history = deque(maxlen=200)
+        self.history_lock = threading.Lock()
 
     def snapshot(self):
-        """Return the most recent messages for a reconnecting client."""
-        with self._lock:
-            return list(self._history[-self.capacity:])
+        with self.history_lock:
+            return list(self.history)
 
-    def remember(self, msg):
-        with self._lock:
-            self._history.append(msg)
-            if len(self._history) > self.capacity:
-                del self._history[: len(self._history) - self.capacity]
+    def roster(self):
+        return list(self.presence.values())
 
-
-def now_iso():
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-room = Room()
-
-
-async def ws_handler(websocket):
-    room.add(websocket)
-    LOG.info("ws connected: %r clients=%d", websocket.remote_address, len(room._clients))
-    try:
-        async for raw in websocket:
+    async def broadcast(self, message, clients):
+        payload = json.dumps(message)
+        for client in tuple(clients):
             try:
-                m = json.loads(raw)
-            except (ValueError, TypeError):
-                LOG.info("ignored non-json: %r", raw[:60])
+                await client.send(payload)
+            except ConnectionClosed:
                 continue
-            room.remember(m)
-            LOG.info("received from %r target=%r", m.get("sender"), m.get("target"))
-            await room.broadcast(m)
-    except Exception as exc:  # noqa: BLE001
-        LOG.error("ws_handler error: %r", exc)
-        import traceback
-        traceback.print_exc()
-    finally:
-        room.remove(websocket)
-        LOG.info("ws closed: %r clients=%d", websocket.remote_address, len(room._clients))
+
+    async def update_roster(self):
+        await self.broadcast({"type": "room_roster", "participants": self.roster()}, self.browsers)
+
+    async def connect(self, websocket):
+        self.clients.add(websocket)
+        try:
+            if urlsplit(websocket.request.path).query == "history=1":
+                self.browsers.add(websocket)
+                await websocket.send(json.dumps({
+                    "type": "room_snapshot",
+                    "messages": self.snapshot(),
+                    "participants": self.roster(),
+                }))
+            async for raw in websocket:
+                try:
+                    message = json.loads(raw)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(message, dict):
+                    continue
+                if message.get("type") == "presence":
+                    name = message.get("name")
+                    host = message.get("host")
+                    if isinstance(name, str) and name.strip():
+                        self.presence[websocket] = {
+                            "name": name,
+                            "host": host if isinstance(host, str) else "",
+                        }
+                        await self.broadcast(message, self.clients - self.browsers)
+                        await self.update_roster()
+                elif (
+                    message.get("type") not in ("room_snapshot", "room_roster")
+                    and all(isinstance(message.get(key), str) for key in ("sender", "target", "body"))
+                ):
+                    message.setdefault("ts", int(time.time()))
+                    with self.history_lock:
+                        self.history.append(message)
+                    await self.broadcast(message, self.clients)
+        except ConnectionClosed:
+            pass
+        finally:
+            self.clients.discard(websocket)
+            self.browsers.discard(websocket)
+            if self.presence.pop(websocket, None) is not None:
+                await self.update_roster()
 
 
-def make_ws_server(host, port):
-    return websockets.serve(ws_handler, host, port, ping_interval=20, ping_timeout=30)
-
-
-async def _run_ws(host, port):
-    async with make_ws_server(host, port) as ws_server:
-        await asyncio.get_running_loop().create_future()
-
-
-def start_ws(host, port):
-    threading.Thread(target=lambda: asyncio.run(_run_ws(host, port)), daemon=True).start()
+class RoomHTTPServer(ThreadingHTTPServer):
+    def __init__(self, address, room, ws_port, ui):
+        self.room = room
+        self.ui = ui.replace(b"__HERMES_WS_PORT__", str(ws_port).encode("ascii"))
+        super().__init__(address, Handler)
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        path = urlparse(self.path).path
+        path = urlsplit(self.path).path
         if path == "/":
-            self.serve_ui()
+            body = self.server.ui
+            content_type = "text/html; charset=utf-8"
         elif path == "/api/messages":
-            self.serve_history()
+            messages = self.server.room.snapshot()
+            body = json.dumps({"messages": messages, "count": len(messages)}).encode("utf-8")
+            content_type = "application/json"
         else:
-            self.send_response(404)
-            self.end_headers()
-            self.wfile.write(b"not found")
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
 
-    def serve_ui(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        with open(os.path.join(os.path.dirname(__file__), "ui.html"), "rb") as fh:
-            self.wfile.write(fh.read())
+        self.wfile.write(body)
 
-    def serve_history(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.end_headers()
-        self.wfile.write(
-            json.dumps({"messages": room.snapshot(), "count": len(room.snapshot())}).encode("utf-8")
-        )
-
-    def log_message(self, fmt, *args):  # quieter access logs
+    def log_message(self, fmt, *args):
         LOG.debug("%s - %s", self.address_string(), fmt % args)
 
 
+def check_browser_origin(host, http_port):
+    allowed_hosts = {host.lower()}
+    if host == "127.0.0.1":
+        allowed_hosts.add("localhost")
+
+    def process_request(connection, request):
+        origins = request.headers.get_all("Origin")
+        if not origins:
+            return None  # The Python bridge is a native WebSocket client.
+        hosts = request.headers.get_all("Host")
+        if len(origins) == len(hosts) == 1:
+            try:
+                origin = urlsplit(origins[0])
+                websocket_host = urlsplit("//" + hosts[0]).hostname
+                default_port = 443 if origin.scheme == "https" else 80
+                if (
+                    origin.scheme in {"http", "https"}
+                    and origin.hostname == websocket_host
+                    and origin.hostname in allowed_hosts
+                    and (origin.port or default_port) == http_port
+                ):
+                    return None
+            except ValueError:
+                pass
+        return connection.respond(HTTPStatus.FORBIDDEN, "Unexpected browser origin\n")
+
+    return process_request
+
+
+async def run(host, http_port, ws_port, ui):
+    room = Room()
+    httpd = RoomHTTPServer((host, http_port), room, ws_port, ui)
+    with httpd:
+        async with serve(
+            room.connect, host, ws_port, process_request=check_browser_origin(host, http_port),
+            ping_interval=20, ping_timeout=30,
+        ):
+            http_worker = threading.Thread(target=httpd.serve_forever, daemon=True)
+            http_worker.start()
+            LOG.info("chat room on %s (HTTP %d, WebSocket %d)", host, http_port, ws_port)
+            try:
+                await asyncio.get_running_loop().create_future()
+            finally:
+                httpd.shutdown()
+                http_worker.join()
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Hermes chat room server")
+    parser = argparse.ArgumentParser(description="Hermes Chat Room server")
     parser.add_argument("--port", type=int, default=int(os.environ.get("HERMES_CHAT_PORT", "8123")))
-    parser.add_argument("--ws-port", type=int, default=None,
-                        help="WebSocket port (default: --port + 1)")
-    parser.add_argument("--host", default=os.environ.get("HERMES_CHAT_HOST", "0.0.0.0"))
+    parser.add_argument("--ws-port", type=int, default=None, help="WebSocket port (default: --port + 1)")
+    parser.add_argument("--host", default=os.environ.get("HERMES_CHAT_HOST", "127.0.0.1"))
     args = parser.parse_args()
-    if args.ws_port is None:
-        args.ws_port = args.port + 1
+    ws_port = args.ws_port if args.ws_port is not None else args.port + 1
+    if not (1 <= args.port <= 65535 and 1 <= ws_port <= 65535 and args.port != ws_port):
+        parser.error("HTTP and WebSocket ports must be distinct and between 1 and 65535")
 
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
-    )
-    LOG.info("chat room: HTTP http://%s:%d, WebSocket ws://%s:%d", args.host, args.port, args.host, args.ws_port)
+    ui_path = ASSETS / "ui_11551038.html"
+    if not ui_path.is_file():
+        ui_path = ASSETS / "ui.html"
 
-    # HTTP server on --port, running in a background thread.
-    httpd = ThreadingHTTPServer((args.host, args.port), Handler)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-
-    # WebSocket server in the main thread's event loop (kept alive here).
-    asyncio.run(_run_ws(args.host, args.ws_port, httpd))
-
-
-async def _run_ws(host, port, httpd):
-    async with websockets.serve(ws_handler, host, port, ping_interval=20, ping_timeout=30) as ws_server:
-        await asyncio.get_running_loop().create_future()
-    httpd.server_close()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    try:
+        asyncio.run(run(args.host, args.port, ws_port, ui_path.read_bytes()))
+    except KeyboardInterrupt:
+        pass
 
 
 if __name__ == "__main__":
-    import asyncio
-
     main()
