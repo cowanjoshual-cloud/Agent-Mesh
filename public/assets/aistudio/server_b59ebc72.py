@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import threading
@@ -24,6 +25,8 @@ LOG = logging.getLogger("hermes-mesh")
 ASSETS = Path(__file__).resolve().parent
 HISTORY_LIMIT = 200
 MESSAGE_LIMIT = 8000
+SYNC_PAGE = 16
+MAX_HANDOFFS = 6
 
 
 class History:
@@ -31,16 +34,28 @@ class History:
         self.lock = threading.Lock()
         self.db = None
         self.messages = deque(maxlen=HISTORY_LIMIT)
+        self.room_id = uuid4().hex
+        self.last_sequence = 0
         if path:
             path.parent.mkdir(parents=True, exist_ok=True)
             self.db = sqlite3.connect(path)
-            self.db.execute("CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
-            for (payload,) in self.db.execute("SELECT payload FROM messages ORDER BY rowid"):
-                self.messages.append(json.loads(payload))
-            for message in self.snapshot():
-                for agent, status in message.get("delivery", {}).items():
-                    if status == "waiting":
-                        self.set_delivery(message["id"], agent, "interrupted")
+            with self.db:
+                self.db.execute("CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
+                self.db.execute("CREATE TABLE IF NOT EXISTS room_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                self.db.execute("INSERT OR IGNORE INTO room_metadata VALUES ('room_id', ?)", (self.room_id,))
+            self.room_id = self.db.execute("SELECT value FROM room_metadata WHERE key='room_id'").fetchone()[0]
+            recent = self.db.execute(
+                "SELECT rowid, payload FROM messages ORDER BY rowid DESC LIMIT ?", (HISTORY_LIMIT,),
+            ).fetchall()
+            for sequence, payload in reversed(recent):
+                self.messages.append({**json.loads(payload), "sequence": sequence})
+                self.last_sequence = sequence
+            pending = self.db.execute(
+                "SELECT messages.id, delivery.key FROM messages, "
+                "json_each(messages.payload, '$.delivery') AS delivery WHERE delivery.value = 'waiting'"
+            ).fetchall()
+            for message_id, agent in pending:
+                self.set_delivery(message_id, agent, "interrupted")
 
     def snapshot(self):
         with self.lock:
@@ -48,17 +63,20 @@ class History:
 
     def save(self, *messages):
         with self.lock:
+            for message in messages:
+                if "sequence" not in message:
+                    self.last_sequence += 1
+                    message["sequence"] = self.last_sequence
             if self.db is not None:
                 with self.db:
                     self.db.executemany(
-                        "INSERT INTO messages VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET payload=excluded.payload",
-                        [(m["id"], json.dumps(m, ensure_ascii=False)) for m in messages],
-                    )
-                    self.db.execute(
-                        "DELETE FROM messages WHERE rowid IN "
-                        "(SELECT rowid FROM messages ORDER BY rowid DESC LIMIT -1 OFFSET ?)", (HISTORY_LIMIT,),
+                        "INSERT INTO messages (rowid, id, payload) VALUES (?, ?, ?) "
+                        "ON CONFLICT (id) DO UPDATE SET payload=excluded.payload",
+                        [(m["sequence"], m["id"], json.dumps(m, ensure_ascii=False)) for m in messages],
                     )
             for message in messages:
+                if self.messages and message["sequence"] < self.messages[0]["sequence"]:
+                    continue
                 for index, previous in enumerate(self.messages):
                     if previous["id"] == message["id"]:
                         self.messages[index] = message
@@ -66,10 +84,24 @@ class History:
                 else:
                     self.messages.append(message)
 
+    def events_after(self, sequence):
+        with self.lock:
+            if self.db is None:
+                return [m for m in self.messages if m["sequence"] > sequence][:SYNC_PAGE]
+            rows = self.db.execute(
+                "SELECT rowid, payload FROM messages WHERE rowid > ? ORDER BY rowid LIMIT ?",
+                (sequence, SYNC_PAGE),
+            )
+            return [{**json.loads(payload), "sequence": rowid} for rowid, payload in rows]
+
     def with_delivery(self, message_id, agent, status):
-        for message in reversed(self.snapshot()):
-            if message["id"] == message_id and message.get("delivery", {}).get(agent) == "waiting":
-                return {**message, "delivery": {**message["delivery"], agent: status}}
+        if self.db is not None:
+            result = self.db.execute("SELECT rowid, payload FROM messages WHERE id = ?", (message_id,)).fetchone()
+            message = {**json.loads(result[1]), "sequence": result[0]} if result else None
+        else:
+            message = next((m for m in self.snapshot() if m["id"] == message_id), None)
+        if message is not None and message.get("delivery", {}).get(agent) == "waiting":
+            return {**message, "delivery": {**message["delivery"], agent: status}}
         return None
 
     def set_delivery(self, message_id, agent, status):
@@ -78,15 +110,14 @@ class History:
             self.save(updated)
         return updated is not None
 
-    def context_for(self, agent, sender):
-        history = self.snapshot()
-        ids = {m["id"] for m in history if m["sender"] == sender and agent in m.get("delivery", {})}
-        messages = [m for m in history if m["id"] in ids or (m.get("reply_to") in ids and m["sender"] == agent)]
-        return [{"sender": m["sender"], "body": m["body"][:1200]} for m in messages[-8:]]
-
     def close(self):
         if self.db is not None:
             self.db.close()
+
+
+class Exchange:
+    def __init__(self):
+        self.remaining_handoffs = MAX_HANDOFFS
 
 
 class Room:
@@ -95,7 +126,9 @@ class Room:
         self.names = names
         self.browsers = set()
         self.agents = {}
+        self.session_bridges = set()
         self.pending = {}
+        self.turn_lock = asyncio.Lock()
 
     def roster(self):
         return [
@@ -106,7 +139,7 @@ class Room:
     @staticmethod
     async def send(client, message):
         try:
-            await client.send(json.dumps(message))
+            await client.send(json.dumps(message, ensure_ascii=False))
             return True
         except ConnectionClosed:
             return False
@@ -115,9 +148,59 @@ class Room:
         for client in tuple(self.browsers):
             await self.send(client, message)
 
+    async def announce_roster(self):
+        event = {"type": "room_roster", "participants": self.roster()}
+        await self.broadcast(event)
+        for client in tuple(self.session_bridges):
+            await self.send(client, event)
+
+    async def publish_message(self, message):
+        await self.broadcast(message)
+        event = {"type": "room_event", "message": message}
+        for client in tuple(self.session_bridges):
+            await self.send(client, event)
+
     async def publish_delivery(self, message_id, agent, status):
         if self.history.set_delivery(message_id, agent, status):
             await self.broadcast({"type": "room_delivery", "id": message_id, "agent": agent, "status": status})
+
+    def mentions(self, body, sender=None):
+        names = {name.casefold(): name for name in dict.fromkeys([*self.names, *self.agents])}
+        selected = []
+        for match in re.finditer(r"(?m)^[ \t]*@([A-Za-z0-9_-]+)(?=[: ,\t]|\r?$)", body):
+            name = names.get(match[1].casefold())
+            if name and name != sender and name not in selected:
+                selected.append(name)
+        return selected
+
+    def start_jobs(self, message, recipients, exchange):
+        bridges = {}
+        for name in recipients:
+            client = self.agents.get(name)
+            if client is None:
+                message["delivery"][name] = "offline"
+            else:
+                message["delivery"][name] = "waiting"
+                self.pending[name][message["id"]] = exchange
+                bridges[name] = client
+        return bridges
+
+    async def dispatch(self, message, bridges):
+        for name, client in bridges.items():
+            job = {
+                "type": "request", "id": message["id"], "sender": message["sender"],
+                "source_target": message["target"], "target": name, "body": message["body"],
+                "sequence": message["sequence"],
+            }
+            if client not in self.session_bridges:
+                job["context"] = [
+                    {"sender": item["sender"], "body": item["body"][:1200]}
+                    for item in self.history.snapshot()[-13:]
+                    if item["id"] != message["id"] and not item.get("failed")
+                ]
+            if self.agents.get(name) is not client or not await self.send(client, job):
+                self.pending.get(name, {}).pop(message["id"], None)
+                await self.publish_delivery(message["id"], name, "offline")
 
     async def browser_message(self, client, data):
         sender, target, body = (data.get(key) for key in ("sender", "target", "body"))
@@ -127,41 +210,28 @@ class Room:
         if len(body) > MESSAGE_LIMIT:
             await self.send(client, {"type": "room_error", "body": "This message is too long."})
             return
-        if target in {"@all", "@room"}:
-            recipients = []
+        mentions = self.mentions(body) if target in {"@all", "@room", "@agents"} else []
+        if mentions:
+            recipients = mentions
+            target = ", ".join(mentions)
         elif target == "@agents":
             recipients = list(self.agents)
-        elif target in self.agents:
-            recipients = [target]
-        else:
+            if not recipients:
+                await self.send(client, {"type": "room_error", "body": "No Hermes agents are online."})
+                return
+        elif target in {"@all", "@room"}:
             recipients = []
+        else:
+            recipients = [target[:64]]
 
         message = {
-            "id": uuid4().hex, "sender": sender.strip()[:24], "target": target[:64],
-            "body": body, "ts": int(time.time()),
-            "delivery": dict.fromkeys(recipients, "waiting"),
+            "id": uuid4().hex, "sender": sender.strip()[:24], "target": target[:192],
+            "body": body, "ts": int(time.time()), "delivery": {},
         }
-        if not recipients and target not in {"@all", "@room", "@agents"}:
-            message["delivery"][message["target"]] = "offline"
-        if target == "@agents" and not recipients:
-            await self.send(client, {"type": "room_error", "body": "No Hermes agents are online."})
-            return
-
-        bridges = {name: self.agents[name] for name in recipients}
-        jobs = {
-            name: {"type": "request", **message, "target": name,
-                   "context": self.history.context_for(name, message["sender"])}
-            for name in recipients
-        }
+        bridges = self.start_jobs(message, recipients, Exchange())
         self.history.save(message)
-        for name in recipients:
-            self.pending[name].add(message["id"])
-        await self.broadcast(message)
-        for name, job in jobs.items():
-            bridge = bridges[name]
-            if self.agents.get(name) is not bridge or not await self.send(bridge, job):
-                self.pending.get(name, set()).discard(message["id"])
-                await self.publish_delivery(message["id"], name, "offline")
+        await self.publish_message(message)
+        await self.dispatch(message, bridges)
 
     async def browser(self, client):
         self.browsers.add(client)
@@ -170,9 +240,57 @@ class Room:
                 "type": "room_snapshot", "messages": self.history.snapshot(), "participants": self.roster(),
             })
             async for data in self.read_messages(client):
-                await self.browser_message(client, data)
+                async with self.turn_lock:
+                    await self.browser_message(client, data)
         finally:
             self.browsers.discard(client)
+
+    async def sync_bridge(self, client, hello):
+        cursor = hello.get("cursor")
+        if (
+            hello.get("room_id") != self.history.room_id or type(cursor) is not int
+            or not 0 <= cursor <= self.history.last_sequence
+        ):
+            cursor = 0
+        if not await self.send(client, {"type": "room_identity", "room_id": self.history.room_id}):
+            return False
+        while page := self.history.events_after(cursor):
+            if not await self.send(client, {"type": "room_sync", "messages": page}):
+                return False
+            cursor = page[-1]["sequence"]
+        return True
+
+    async def accept_reply(self, client, name, data):
+        reply_to, body = data.get("reply_to"), data.get("body")
+        if (
+            data.get("type") != "reply" or not isinstance(reply_to, str)
+            or not isinstance(body, str) or not body.strip()
+        ):
+            return
+        exchange = self.pending[name].pop(reply_to, None)
+        if exchange is None:
+            return
+        failed = data.get("failed") is True
+        body = body[:MESSAGE_LIMIT]
+        recipients = []
+        if not failed and client in self.session_bridges:
+            mentioned = [agent for agent in self.mentions(body, sender=name)
+                         if self.agents.get(agent) in self.session_bridges]
+            recipients = mentioned[:exchange.remaining_handoffs]
+            exchange.remaining_handoffs -= len(recipients)
+        result = {
+            "id": uuid4().hex, "type": "reply", "sender": name,
+            "target": ", ".join(recipients) or "@all", "body": body,
+            "reply_to": reply_to, "ts": int(time.time()), "failed": failed, "delivery": {},
+        }
+        bridges = self.start_jobs(result, recipients, exchange)
+        status = "failed" if failed else "replied"
+        updated = self.history.with_delivery(reply_to, name, status)
+        self.history.save(*([updated, result] if updated is not None else [result]))
+        await self.publish_message(result)
+        if updated is not None:
+            await self.broadcast({"type": "room_delivery", "id": reply_to, "agent": name, "status": status})
+        await self.dispatch(result, bridges)
 
     async def bridge(self, client):
         name = None
@@ -188,44 +306,33 @@ class Room:
             ):
                 await client.close(1008, "Bridge name unavailable")
                 return
-
+            room_protocol = hello.get("room_protocol") == 2
+            if room_protocol and not await self.sync_bridge(client, hello):
+                return
+            if requested in self.agents:
+                await client.close(1008, "Bridge name unavailable")
+                return
             name = requested
             self.agents[name] = client
-            self.pending[name] = set()
-            LOG.info("bridge online: %s", name)
-            await self.broadcast({"type": "room_roster", "participants": self.roster()})
+            self.pending[name] = {}
+            if room_protocol:
+                self.session_bridges.add(client)
+            LOG.info("bridge online: %s (room protocol %s)", name, 2 if room_protocol else 1)
+            await self.announce_roster()
             async for data in messages:
-                reply_to, body = data.get("reply_to"), data.get("body")
-                if (
-                    data.get("type") != "reply" or not isinstance(reply_to, str)
-                    or reply_to not in self.pending[name] or not isinstance(body, str) or not body.strip()
-                ):
-                    continue
-                self.pending[name].remove(reply_to)
-                failed = data.get("failed") is True
-                result = {
-                    "id": uuid4().hex, "type": "reply", "sender": name, "target": "@all",
-                    "body": body[:MESSAGE_LIMIT], "reply_to": reply_to, "ts": int(time.time()), "failed": failed,
-                }
-                status = "failed" if failed else "replied"
-                updated = self.history.with_delivery(reply_to, name, status)
-                if updated is None:
-                    self.history.save(result)
-                else:
-                    self.history.save(updated, result)
-                await self.broadcast(result)
-                if updated is not None:
-                    await self.broadcast({"type": "room_delivery", "id": reply_to, "agent": name, "status": status})
+                async with self.turn_lock:
+                    await self.accept_reply(client, name, data)
         except TimeoutError:
             await client.close(1008, "Bridge did not register")
         finally:
             if name is not None:
                 del self.agents[name]
+                self.session_bridges.discard(client)
                 pending = self.pending.pop(name)
                 LOG.info("bridge offline: %s", name)
                 for message_id in pending:
                     await self.publish_delivery(message_id, name, "interrupted")
-                await self.broadcast({"type": "room_roster", "participants": self.roster()})
+                await self.announce_roster()
 
     @staticmethod
     async def read_messages(client):
@@ -404,7 +511,7 @@ def main():
     parser.add_argument("--port", type=int, default=int(os.environ.get("HERMES_CHAT_PORT", "8123")))
     parser.add_argument("--ws-port", type=int, help="WebSocket port (standalone default: --port + 1)")
     parser.add_argument("--host", default=os.environ.get("HERMES_CHAT_HOST", "127.0.0.1"))
-    parser.add_argument("--history", type=Path, help="Save the latest 200 room messages in this SQLite file")
+    parser.add_argument("--history", type=Path, help="Archive room messages in this SQLite file")
     parser.add_argument("--agent", action="append", default=[], help="Known bridge name. Repeat per agent.")
     parser.add_argument("--proxy-origin", help="Serve HTTP and WebSockets on one loopback port behind this origin")
     parser.add_argument("--tailscale-user", default=os.environ.get("HERMES_CHAT_TAILSCALE_USER"))

@@ -4,8 +4,18 @@ Hermes Mesh gives a signed-in operator one browser room for their Hermes
 instances. The sidebar shows which agents are available. Choose a single agent,
 select **All online Hermes** to ask each connected agent, or use **Room** for
 a message that does not run Hermes. Directed messages show the delivery
-state for each agent. Hermes receives up to eight recent turns from that
-operator's prior conversation with the same agent.
+state for each agent.
+
+The operator and all connected Hermes instances share one transcript. Each
+bridge mirrors the room archive and resumes its own local Hermes session
+between messages and after a restart. A turn receives new shared messages
+within its context budget, including posts addressed to other participants.
+
+Start a line with @AgentName to invite that agent into the conversation.
+For example, send @Home: ask GreenHouse for its view in Room chat. When Home
+starts a line with @GreenHouse:, GreenHouse can answer in the room using the
+same shared context. Each human message can trigger up to six follow-on agent
+turns through these mentions. Room sessions use Hermes's planning toolset.
 
 ## Start the P920 hub
 
@@ -36,10 +46,11 @@ serving the page, history, or WebSocket. Use the same URL scheme in
 you can use the HTTPS form of Tailscale Serve, an https:// origin, and wss://
 bridge URLs.
 
-History is bounded to the newest 200 messages. A configured history file keeps
-messages across hub restarts. If an agent or the hub disconnects during a
-request, the room marks that request interrupted. Send a new message when
-you want to retry. The room never replays pending prompts automatically.
+The app shows the newest 200 messages. With a configured history file, the hub
+archives the full transcript and bridges can catch up after reconnecting.
+If an agent or the hub disconnects during a request, the room marks that
+request interrupted. Send a new message when you want to retry. Pending
+prompts are never replayed automatically.
 
 For local development, omit --proxy-origin and the Tailscale user. Open
 http://127.0.0.1:8123. The local WebSocket listener defaults to port 8124.
