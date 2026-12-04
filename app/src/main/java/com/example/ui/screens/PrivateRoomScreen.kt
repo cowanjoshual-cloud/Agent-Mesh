@@ -41,7 +41,7 @@ import com.example.network.PrivateRoomPacket
 import com.example.ui.PrivateRoomViewModel
 
 @Composable
-fun PrivateRoomScreen(viewModel: PrivateRoomViewModel, onOpenWorkspace: () -> Unit) {
+fun PrivateRoomScreen(viewModel: PrivateRoomViewModel, onOpenWorkspace: (() -> Unit)?) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     var target by rememberSaveable { mutableStateOf("@agents") }
     var draft by rememberSaveable { mutableStateOf("") }
@@ -172,8 +172,10 @@ fun PrivateRoomScreen(viewModel: PrivateRoomViewModel, onOpenWorkspace: () -> Un
                         name, { if (it.length <= 24) name = it },
                         label = { Text("Your name") }, singleLine = true
                     )
-                    TextButton(onClick = { showSettings = false; onOpenWorkspace() }) {
-                        Text("Open cloud workspace")
+                    onOpenWorkspace?.let { openWorkspace ->
+                        TextButton(onClick = { showSettings = false; openWorkspace() }) {
+                            Text("Open cloud workspace")
+                        }
                     }
                 }
             },

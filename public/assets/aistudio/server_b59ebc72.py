@@ -14,7 +14,7 @@ from collections import deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from websockets.asyncio.server import serve
@@ -277,14 +277,27 @@ class Handler(BaseHTTPRequestHandler):
 
 class DownloadHandler(BaseHTTPRequestHandler):
     def do_GET(self):
+        self.send_apk(include_body=True)
+
+    def do_HEAD(self):
+        self.send_apk(include_body=False)
+
+    def send_apk(self, include_body):
         if self.headers.get_all("Tailscale-User-Login") != [self.server.owner]:
             self.send_error(HTTPStatus.FORBIDDEN)
             return
-        if urlsplit(self.path).path not in {"/", "/download/hermes-mesh.apk"}:
+        url = urlsplit(self.path)
+        if url.path not in {"/", "/download/hermes-mesh.apk"}:
             self.send_error(HTTPStatus.NOT_FOUND)
             return
+        private_edition = parse_qs(url.query).get("edition") == ["private"]
+        apk_path = self.server.private_apk_path if private_edition else self.server.apk_path
+        if apk_path is None:
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        filename = "Hermes-Mesh-Private.apk" if private_edition else "Hermes-Mesh.apk"
         try:
-            apk = self.server.apk_path.open("rb")
+            apk = apk_path.open("rb")
         except OSError:
             self.send_error(HTTPStatus.NOT_FOUND)
             return
@@ -292,14 +305,15 @@ class DownloadHandler(BaseHTTPRequestHandler):
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "application/vnd.android.package-archive")
             self.send_header("Content-Length", str(os.fstat(apk.fileno()).st_size))
-            self.send_header("Content-Disposition", 'attachment; filename="Hermes-Mesh.apk"')
+            self.send_header("Content-Disposition", "attachment; filename=" + filename)
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
-            try:
-                shutil.copyfileobj(apk, self.wfile)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            if include_body:
+                try:
+                    shutil.copyfileobj(apk, self.wfile)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
 
 def response_headers(content_type, body):
@@ -364,6 +378,7 @@ async def run(args, ui, history):
                 with ThreadingHTTPServer(("127.0.0.1", args.android_download_port), DownloadHandler) as downloads:
                     downloads.owner = args.tailscale_user
                     downloads.apk_path = args.android_apk
+                    downloads.private_apk_path = args.android_private_apk
                     worker = threading.Thread(target=downloads.serve_forever, daemon=True)
                     worker.start()
                     try:
@@ -394,8 +409,11 @@ def main():
     parser.add_argument("--proxy-origin", help="Serve HTTP and WebSockets on one loopback port behind this origin")
     parser.add_argument("--tailscale-user", default=os.environ.get("HERMES_CHAT_TAILSCALE_USER"))
     parser.add_argument("--android-apk", type=Path, help="Serve this APK to the authorized Tailscale account")
+    parser.add_argument("--android-private-apk", type=Path, help="Optional side-by-side Android APK")
     parser.add_argument("--android-download-port", type=int, default=18125)
     args = parser.parse_args()
+    if args.android_private_apk is not None and args.android_apk is None:
+        parser.error("--android-private-apk requires --android-apk")
     if args.android_apk is not None and not args.proxy_origin:
         parser.error("Android downloads require private proxy mode")
     if args.proxy_origin:

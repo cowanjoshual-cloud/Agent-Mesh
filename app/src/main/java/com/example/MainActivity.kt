@@ -132,11 +132,14 @@ class MainActivity : ComponentActivity() {
         setContent {
             val privateRoom: PrivateRoomViewModel = viewModel()
             var showPrivateRoom by rememberSaveable {
-                mutableStateOf(privateRoom.state.value.address.isNotBlank())
+                mutableStateOf(BuildConfig.PRIVATE_ROOM_ONLY || privateRoom.state.value.address.isNotBlank())
             }
             if (showPrivateRoom) {
                 HermesMeshTheme(blueprint = LiveBlueprintState()) {
-                    PrivateRoomScreen(privateRoom, onOpenWorkspace = { showPrivateRoom = false })
+                    PrivateRoomScreen(
+                        privateRoom,
+                        onOpenWorkspace = if (BuildConfig.PRIVATE_ROOM_ONLY) null else ({ showPrivateRoom = false })
+                    )
                 }
                 return@setContent
             }

@@ -96,3 +96,11 @@ listener:
     sudo tailscale serve --bg --http=8123 --set-path=/download/hermes-mesh.apk http://127.0.0.1:18125
 
 The download requires the same Tailscale account as the room.
+
+For a private-only debug build that installs separately from Hermes Mesh, add
+-PsideBySidePrivate=true to the Gradle command. Its package ID ends in
+.private, and the launcher label is **Hermes Mesh Private**. Supply a local
+debug Firebase configuration that includes this package ID when building.
+The private room uses Tailscale. To host both versions, pass the regular APK
+via --android-apk and the separate APK via --android-private-apk. The
+side-by-side download uses the same path with ?edition=private.
