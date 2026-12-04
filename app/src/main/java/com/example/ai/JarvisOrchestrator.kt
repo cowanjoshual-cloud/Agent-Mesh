@@ -201,28 +201,28 @@ class JarvisOrchestrator {
 
     private val primaryActionModel: GenerativeModel by lazy {
         Firebase.ai.generativeModel(
-            modelName = "gemini-4-hydrogen",
+            modelName = "gemini-2.5-flash",
             generationConfig = actionConfig(ThinkingLevel.LOW)
         )
     }
 
     private val fallbackActionModel: GenerativeModel by lazy {
         Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
+            modelName = "gemini-2.0-flash-lite",
             generationConfig = actionConfig(ThinkingLevel.MINIMAL)
         )
     }
 
     private val primaryTextModel: GenerativeModel by lazy {
         Firebase.ai.generativeModel(
-            modelName = "gemini-4-hydrogen",
+            modelName = "gemini-2.5-flash",
             generationConfig = textConfig(ThinkingLevel.LOW)
         )
     }
 
     private val fallbackTextModel: GenerativeModel by lazy {
         Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
+            modelName = "gemini-2.0-flash-lite",
             generationConfig = textConfig(ThinkingLevel.MINIMAL)
         )
     }

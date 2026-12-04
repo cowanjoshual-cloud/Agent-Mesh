@@ -64,7 +64,7 @@ class JarvisVoiceEngine(private val context: Context) {
     private var voiceEnabled = true
     private var speechRate = 1.04f
     private var speechPitch = 0.90f
-    private var activeVoiceName = "Charon"
+    private var activeVoiceName = "Schedar"
 
     private val _isSpeaking = MutableStateFlow(false)
     val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
@@ -85,7 +85,7 @@ class JarvisVoiceEngine(private val context: Context) {
 
     @OptIn(PublicPreviewAPI::class)
     private fun getOrCreateTtsModel(voiceName: String): GenerativeModel {
-        val cleanVoice = voiceName.ifBlank { "Charon" }
+        val cleanVoice = voiceName.ifBlank { "Schedar" }
         return ttsModels.getOrPut(cleanVoice) {
             Firebase.ai.generativeModel(
                 modelName = GEMINI_TTS_MODEL,
@@ -317,7 +317,7 @@ class JarvisVoiceEngine(private val context: Context) {
         voiceEnabled = enabled
         speechRate = rate.coerceIn(0.5f, 2.0f)
         speechPitch = pitch.coerceIn(0.5f, 2.0f)
-        activeVoiceName = voiceName.ifBlank { "Charon" }
+        activeVoiceName = voiceName.ifBlank { "Schedar" }
         fallbackTts?.setSpeechRate(speechRate)
         fallbackTts?.setPitch(speechPitch.coerceAtMost(0.92f))
         if (!enabled) {
@@ -467,7 +467,7 @@ class JarvisVoiceEngine(private val context: Context) {
 
     companion object {
         val AVAILABLE_VOICES = listOf(
-            "Charon" to "Charon · Deep Composed Jarvis",
+            "Schedar" to "Schedar · Calm Jarvis",
             "Orus" to "Orus · Crisp Analytical",
             "Fenrir" to "Fenrir · Rich Baritone",
             "Alnilam" to "Alnilam · Calm Tactical",
