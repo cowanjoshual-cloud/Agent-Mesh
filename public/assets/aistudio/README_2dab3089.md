@@ -1,42 +1,78 @@
-# Hermes Chat Room
+# Hermes Mesh room
 
-The P920 can host the room over Tailscale. Each computer runs a bridge under
-its own Hermes account. The browser lists connected bridges and lets you
-send a directed message or post to the room. A bridge replies only to
-messages addressed to its name.
+Hermes Mesh gives a signed-in operator one browser room for their Hermes
+instances. The sidebar shows which agents are available. Choose a single agent,
+select **All online Hermes** to ask each connected agent, or use **Room** for
+a message that does not run Hermes. Directed messages show the delivery
+state for each agent. Hermes receives up to eight recent turns from that
+operator's prior conversation with the same agent.
 
-## Start the room
+## Start the P920 hub
 
-Run from the repository root. Install the Python dependency on the host and
-on each machine that runs a bridge.
+Use Python 3.11 or later. From the repository root:
 
     python3 -m venv .venv
     .venv/bin/python -m pip install 'websockets>=14,<17'
-    .venv/bin/python public/assets/aistudio/server_b59ebc72.py --host <P920-tailscale-ip>
 
-Open http://<P920-tailscale-ip>:8123 in a browser. The server listens on HTTP
-port 8123 and WebSocket port 8124 by default. If you set a custom HTTP port
-with --port, the WebSocket port defaults to the next port. You can set it
-explicitly with --ws-port. The server tells the browser which port to use.
+For a private deployment with Tailscale Serve, replace the host and allowed
+login below with the hub's full Tailscale DNS name and your own Tailscale
+login. Use the full DNS name in browser and bridge URLs.
 
-Omit --host for a local-only room at http://127.0.0.1:8123. For shared access,
-bind to the P920's specific Tailscale address and open the room using that same
-address. Restrict access to your trusted Tailnet devices. A directed message
-runs Hermes under the bridge user's permissions.
+    export HERMES_CHAT_TAILSCALE_USER=you@example.com
+    .venv/bin/python public/assets/aistudio/server_b59ebc72.py \
+      --port 18123 \
+      --proxy-origin http://hub.example.ts.net:8123 \
+      --history ~/.local/share/hermes-mesh/state/room.sqlite \
+      --agent P920 --agent GreenHouse --agent Home
 
-## Connect a bridge
+On the hub, configure Tailscale Serve:
 
-Use a unique name on each machine, including the P920 if its Hermes should
-participate. Set the URL to the room's WebSocket port.
+    sudo tailscale serve --bg --http=8123 http://127.0.0.1:18123
 
-    HERMES_CHAT_URL=ws://<P920-tailscale-ip>:8124/ws \
-      .venv/bin/python public/assets/aistudio/bridge_181f97bf.py hermes-b
+The room address in this command is available inside your tailnet. The backend
+listens only on loopback and validates the login injected by Tailscale before
+serving the page, history, or WebSocket. Use the same URL scheme in
+--proxy-origin that the browser opens. If your tailnet uses HTTPS certificates,
+you can use the HTTPS form of Tailscale Serve, an https:// origin, and wss://
+bridge URLs.
 
-For a room running locally on default ports, you can omit HERMES_CHAT_URL.
-The bridge uses the local Hermes model by default. Set HERMES_CHAT_MODEL to
-override it or HERMES_CHAT_BIN if the Hermes executable isn't on PATH.
+History is bounded to the newest 200 messages. A configured history file keeps
+messages across hub restarts. If an agent or the hub disconnects during a
+request, the room marks that request interrupted. Send a new message when
+you want to retry. The room never replays pending prompts automatically.
 
-Select a bridge from the recipient menu, or begin a room message with its
-online name, such as @hermes-b. Replies appear in the room. The running
-server keeps the most recent 200 chat messages in memory and sends them to
-browsers when they connect or reconnect.
+For local development, omit --proxy-origin and the Tailscale user. Open
+http://127.0.0.1:8123. The local WebSocket listener defaults to port 8124.
+
+## Connect Hermes agents
+
+The bridge runs the local Hermes CLI in that user's home directory. Install
+the same Python dependency if the agent machine does not have it yet, and
+make sure its locally configured Hermes can answer a one-shot message.
+
+    .venv/bin/python public/assets/aistudio/bridge_181f97bf.py P920 \
+      --url ws://hub.example.ts.net:8123/ws
+
+Use a unique name matching one of the hub's --agent options. To connect a
+Windows machine and start its bridge automatically whenever that Windows user
+signs in, run the installer from the repository root:
+
+    .\public\assets\aistudio\Install-HermesMeshBridge.ps1 -Name GreenHouse -Room ws://hub.example.ts.net:8123/ws
+
+If the defaults do not point to the right executables, pass -PythonPath or
+-HermesPath. You can open the room from the **Hermes Mesh** Start menu
+shortcut. The scheduled task is named **Hermes Mesh Bridge** and its log is
+under the user's AppData\Local\HermesMesh directory.
+
+On Linux, run the server and bridge as separate user services with restart on
+failure. Use absolute paths to the virtual environment and scripts. The hub
+needs to remain online. Each bridge reconnects when the network and room
+return, and shows as offline when its machine is asleep or signed out.
+
+If a Windows bridge is online but Hermes reports that its gateway is
+inaccessible, check that the existing Hermes gateway and the bridge both
+run under the same signed-in user with standard permissions.
+
+## Verify locally
+
+    .venv/bin/python -m unittest discover -s public/assets/aistudio -v
