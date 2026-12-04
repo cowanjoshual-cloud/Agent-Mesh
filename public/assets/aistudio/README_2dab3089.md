@@ -89,6 +89,10 @@ To build an APK provisioned for the hub, pass its address to Gradle:
     ./gradlew -PprivateMeshRoomUrl=http://hub.example.ts.net:8123 :app:assembleDebug
 
 Use the same signing key as the app already installed on the phone when
-building an in-place update. The hub can serve an APK at
-/download/hermes-mesh.apk when it runs with --android-apk and private proxy
-mode.
+building an in-place update. For an optional private APK download, start the
+hub with --android-apk and point the download path at its separate loopback
+listener:
+
+    sudo tailscale serve --bg --http=8123 --set-path=/download/hermes-mesh.apk http://127.0.0.1:18125
+
+The download requires the same Tailscale account as the room.

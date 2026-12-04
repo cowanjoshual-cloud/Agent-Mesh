@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import shutil
 import sqlite3
 import threading
 import time
@@ -248,9 +249,8 @@ class Room:
 
 
 class Web:
-    def __init__(self, history, ui, ws_port, android_apk=None):
+    def __init__(self, history, ui, ws_port):
         self.history = history
-        self.android_apk = android_apk
         self.ui = ui.replace(b"__HERMES_WS_PORT__", str(ws_port or "").encode("ascii"))
 
     def response(self, path):
@@ -260,11 +260,6 @@ class Web:
             messages = self.history.snapshot()
             body = json.dumps({"messages": messages, "count": len(messages)}).encode("utf-8")
             return HTTPStatus.OK, "application/json", body
-        if path == "/download/hermes-mesh.apk" and self.android_apk is not None:
-            try:
-                return HTTPStatus.OK, "application/vnd.android.package-archive", self.android_apk.read_bytes()
-            except OSError:
-                LOG.warning("Android package is unavailable")
         if path == "/health":
             return HTTPStatus.OK, "text/plain; charset=utf-8", b"ok\n"
         return HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"Not found\n"
@@ -278,6 +273,33 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(key, value)
         self.end_headers()
         self.wfile.write(body)
+
+
+class DownloadHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.headers.get_all("Tailscale-User-Login") != [self.server.owner]:
+            self.send_error(HTTPStatus.FORBIDDEN)
+            return
+        if urlsplit(self.path).path not in {"/", "/download/hermes-mesh.apk"}:
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        try:
+            apk = self.server.apk_path.open("rb")
+        except OSError:
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        with apk:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/vnd.android.package-archive")
+            self.send_header("Content-Length", str(os.fstat(apk.fileno()).st_size))
+            self.send_header("Content-Disposition", 'attachment; filename="Hermes-Mesh.apk"')
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            try:
+                shutil.copyfileobj(apk, self.wfile)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
 
 def response_headers(content_type, body):
@@ -329,14 +351,26 @@ async def run(args, ui, history):
     room = Room(history, args.agent)
     proxy_mode = args.proxy_origin is not None
     ws_port = args.port if proxy_mode else (args.ws_port or args.port + 1)
-    web = Web(history, ui, None if proxy_mode else ws_port, args.android_apk)
+    web = Web(history, ui, None if proxy_mode else ws_port)
     process_request = handshake(
         args.host, args.port, web if proxy_mode else None, args.proxy_origin, args.tailscale_user,
     )
     async with serve(room.connect, args.host, ws_port, process_request=process_request, max_size=128_000):
         if proxy_mode:
             LOG.info("room on %s:%d behind %s", args.host, args.port, args.proxy_origin)
-            await asyncio.get_running_loop().create_future()
+            if args.android_apk is None:
+                await asyncio.get_running_loop().create_future()
+            else:
+                with ThreadingHTTPServer(("127.0.0.1", args.android_download_port), DownloadHandler) as downloads:
+                    downloads.owner = args.tailscale_user
+                    downloads.apk_path = args.android_apk
+                    worker = threading.Thread(target=downloads.serve_forever, daemon=True)
+                    worker.start()
+                    try:
+                        await asyncio.get_running_loop().create_future()
+                    finally:
+                        downloads.shutdown()
+                        worker.join()
             return
         with ThreadingHTTPServer((args.host, args.port), Handler) as httpd:
             httpd.web = web
@@ -360,6 +394,7 @@ def main():
     parser.add_argument("--proxy-origin", help="Serve HTTP and WebSockets on one loopback port behind this origin")
     parser.add_argument("--tailscale-user", default=os.environ.get("HERMES_CHAT_TAILSCALE_USER"))
     parser.add_argument("--android-apk", type=Path, help="Serve this APK to the authorized Tailscale account")
+    parser.add_argument("--android-download-port", type=int, default=18125)
     args = parser.parse_args()
     if args.android_apk is not None and not args.proxy_origin:
         parser.error("Android downloads require private proxy mode")
