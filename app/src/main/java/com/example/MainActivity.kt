@@ -13,10 +13,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
@@ -200,6 +202,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun HermesMeshRoot(
     viewModel: MeshViewModel,
@@ -323,12 +326,13 @@ private fun HermesMeshRoot(
             .background(MaterialTheme.colorScheme.background)
     ) {
         val useRail = maxWidth >= 600.dp
+        val isImeVisible = WindowInsets.isImeVisible
 
         Scaffold(
             contentWindowInsets = WindowInsets.safeDrawing,
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
             bottomBar = {
-                if (!useRail) {
+                if (!useRail && !isImeVisible) {
                     NavigationBar(
                         containerColor = MaterialTheme.colorScheme.surface
                     ) {

@@ -214,123 +214,52 @@ fun AgentManagerScreen(
             }
         }
 
-        // 1-Line Tailscale Computer Bootstrapper
+        // Scrollable body: nodes list + collapsible 1-line installer
         val linuxCmd = buildOneLineInstaller(false)
         val winCmd = buildOneLineInstaller(true)
-        if (linuxCmd.isNotBlank() || winCmd.isNotBlank()) {
-            Surface(
-                color = tokens.consoleSurface,
-                shape = RoundedCornerShape(tokens.cornerRadiusDp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp)
-                    .border(1.dp, tokens.borderBright, RoundedCornerShape(tokens.cornerRadiusDp))
-            ) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+        var showInstallerCard by remember { mutableStateOf(activeAgents.isEmpty()) }
+
+        LazyColumn(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .testTag("agent_list"),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(tokens.itemSpacingDp)
+        ) {
+            if (activeAgents.isEmpty()) {
+                item {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 28.dp, horizontal = 12.dp),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Icon(
-                            imageVector = Icons.Filled.Terminal,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.secondary,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = "1-Line Installer for ThinkStation P920 & Laptops",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                    Text(
-                        text = "Run once on any computer already on Tailscale to auto-download bridge.py and join this hub.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = {
-                                val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cb.setPrimaryClip(ClipData.newPlainText("Linux/macOS Hermes Installer", linuxCmd))
-                                onShowToast("Copied Linux/macOS 1-line installer")
-                            },
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("copy_linux_installer_button")
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.widthIn(max = 360.dp)
                         ) {
-                            Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Linux / Mac", maxLines = 1)
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cb.setPrimaryClip(ClipData.newPlainText("Windows Hermes Installer", winCmd))
-                                onShowToast("Copied Windows PowerShell 1-line installer")
-                            },
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("copy_windows_installer_button")
-                        ) {
-                            Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Windows PS", maxLines = 1)
+                            Icon(
+                                imageVector = Icons.Filled.SmartToy,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f),
+                                modifier = Modifier.size(44.dp)
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Text(
+                                text = stringResource(R.string.agents_empty_title),
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = stringResource(R.string.agents_empty_subtitle),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
                 }
-            }
-        }
-
-        Spacer(modifier = Modifier.height(6.dp))
-
-        if (activeAgents.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .padding(24.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.widthIn(max = 360.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.SmartToy,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f),
-                        modifier = Modifier.size(48.dp)
-                    )
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Text(
-                        text = stringResource(R.string.agents_empty_title),
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = stringResource(R.string.agents_empty_subtitle),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        } else {
-            LazyColumn(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .testTag("agent_list"),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(tokens.itemSpacingDp)
-            ) {
+            } else {
                 items(activeAgents, key = { it.slotIndex }) { slot ->
                     val runtime = state.runtimeStates[slot.slotIndex] ?: AgentRuntimeState(slot.slotIndex)
                     val accent = tokens.agentPalette[slot.colorIndex % tokens.agentPalette.size]
@@ -356,6 +285,95 @@ fun AgentManagerScreen(
                             onShowToast("Removed ${slot.nickname.ifBlank { "agent" }}")
                         }
                     )
+                }
+            }
+
+            if (linuxCmd.isNotBlank() || winCmd.isNotBlank()) {
+                item {
+                    Surface(
+                        color = tokens.consoleSurface,
+                        shape = RoundedCornerShape(tokens.cornerRadiusDp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, tokens.border, RoundedCornerShape(tokens.cornerRadiusDp))
+                            .clip(RoundedCornerShape(tokens.cornerRadiusDp))
+                            .clickable { showInstallerCard = !showInstallerCard }
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Terminal,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.secondary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = "1-Line Bridge Installer (PC / Laptop)",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                                Text(
+                                    text = if (showInstallerCard) "Hide" else "Show",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+
+                            if (showInstallerCard) {
+                                Text(
+                                    text = "Run once on any computer already on Tailscale to auto-download bridge.py and join this hub.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                            cb.setPrimaryClip(ClipData.newPlainText("Linux/macOS Hermes Installer", linuxCmd))
+                                            onShowToast("Copied Linux/macOS 1-line installer")
+                                        },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("copy_linux_installer_button")
+                                    ) {
+                                        Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Linux / Mac", maxLines = 1)
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                            cb.setPrimaryClip(ClipData.newPlainText("Windows Hermes Installer", winCmd))
+                                            onShowToast("Copied Windows PowerShell 1-line installer")
+                                        },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("copy_windows_installer_button")
+                                    ) {
+                                        Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Windows PS", maxLines = 1)
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
