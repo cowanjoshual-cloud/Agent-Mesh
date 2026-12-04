@@ -115,11 +115,11 @@ fun ForgeScreen(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Live Forge",
+                        text = "Customize",
                         style = MaterialTheme.typography.headlineSmall
                     )
                     Text(
-                        text = "Reshape colors, layout, HUD widgets & automation rules in real time",
+                        text = "Change colors, layout, voice & quick actions anytime",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

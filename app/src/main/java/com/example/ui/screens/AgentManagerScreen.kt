@@ -114,16 +114,12 @@ fun AgentManagerScreen(
                         text = stringResource(R.string.agents_title),
                         style = MaterialTheme.typography.headlineSmall
                     )
+                    val onlineCount = activeAgents.count { state.runtimeStates[it.slotIndex]?.isOnline == true }
                     Text(
-                        text = buildString {
-                            append("${activeAgents.size} of 7 nodes · ")
-                            append(
-                                if (state.tailscaleLink.isVpnActive) {
-                                    "VPN ${state.tailscaleLink.tailscaleIpv4 ?: "online"}"
-                                } else {
-                                    "Tailscale VPN off"
-                                }
-                            )
+                        text = when {
+                            activeAgents.isEmpty() -> "No computers added yet"
+                            onlineCount > 0 -> "$onlineCount of ${activeAgents.size} online"
+                            else -> "${activeAgents.size} saved"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -174,7 +170,7 @@ fun AgentManagerScreen(
                         )
                     }
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text(if (state.isScanning) "Auto-Scanning…" else "Auto-Connect Nodes")
+                    Text(if (state.isScanning) "Scanning…" else "Find Computers")
                 }
 
                 if (!state.tailscaleLink.isVpnActive) {
@@ -191,7 +187,7 @@ fun AgentManagerScreen(
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Turn On Tailscale")
+                        Text("Open Tailscale")
                     }
                 }
 
@@ -209,7 +205,7 @@ fun AgentManagerScreen(
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Tailscale API Key")
+                    Text("Tailscale Key")
                 }
             }
         }

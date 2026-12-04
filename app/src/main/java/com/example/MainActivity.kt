@@ -77,7 +77,6 @@ import com.example.model.TailnetSettings
 import com.example.model.ThreadMode
 import com.example.service.HermesMeshService
 import com.example.ui.MeshViewModel
-import com.example.ui.components.TelemetryHeader
 import com.example.ui.screens.AgentManagerScreen
 import com.example.ui.screens.AuthSplashScreen
 import com.example.ui.screens.ForgeScreen
@@ -394,25 +393,6 @@ private fun HermesMeshRoot(
                 }
 
                 Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
-                    if (state.blueprint.showTelemetryBar) {
-                        TelemetryHeader(
-                            tailscaleLink = state.tailscaleLink,
-                            connectionMode = state.settings.connectionMode,
-                            transportStatus = state.transportStatus,
-                            voiceEnabled = state.settings.voiceEnabled,
-                            jarvisSpeaking = state.jarvisSpeaking,
-                            onToggleVoice = viewModel::toggleVoiceEnabled,
-                            onTailscaleBadgeClick = {
-                                if (!state.tailscaleLink.isVpnActive) {
-                                    viewModel.openTailscaleApp()
-                                } else {
-                                    showTailnetSheet = true
-                                }
-                            },
-                            onOpenSettings = { showTailnetSheet = true }
-                        )
-                    }
-
                     Box(modifier = Modifier.weight(1f)) {
                         NavHost(
                             navController = navController,
@@ -430,8 +410,9 @@ private fun HermesMeshRoot(
                                     onStartVoiceCommand = viewModel::startVoiceCommand,
                                     onStopVoiceCommand = viewModel::stopVoiceCommand,
                                     onStopSpeaking = { viewModel.voiceEngine.stopSpeaking() },
-                                    onRescanDiscovery = viewModel::runJarvisAutoDiscovery,
+                                    onRescanDiscovery = { viewModel.runJarvisAutoDiscovery(speakProgress = false) },
                                     onRunWidget = viewModel::runDynamicWidget,
+                                    onOpenSettings = { showTailnetSheet = true },
                                     onShowToast = showToast
                                 )
                             }
@@ -452,13 +433,13 @@ private fun HermesMeshRoot(
                                         navigateToTopLevel(RoomRoute)
                                     },
                                     onAutoFind = {
-                                        viewModel.runJarvisAutoDiscovery()
-                                        showToast("Jarvis scanning Tailscale nodes…")
+                                        viewModel.runJarvisAutoDiscovery(speakProgress = false)
+                                        showToast("Scanning for computers…")
                                     },
                                     onImportTailscalePeers = { rawText, apiKey ->
                                         viewModel.importTailscaleStatusOrIps(rawText, apiKey) { count ->
                                             if (count > 0) {
-                                                showToast("Imported & probed $count node(s)")
+                                                showToast("Added $count computer(s)")
                                             }
                                         }
                                     },

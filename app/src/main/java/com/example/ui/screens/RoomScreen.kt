@@ -31,7 +31,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -39,7 +38,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -48,8 +46,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Radar
-import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -104,16 +101,25 @@ import com.example.ui.DEFAULT_ALL_HANDS_THREAD_ID
 import com.example.ui.DEFAULT_JARVIS_THREAD_ID
 import com.example.ui.MeshUiState
 import com.example.ui.components.AnimatedStatusDot
-import com.example.ui.components.BootDiagnosticsSheet
 import com.example.ui.components.DynamicWidgetsSheet
 import com.example.ui.components.JarvisActiveStatusBanner
-import com.example.ui.components.ScanningProgressBanner
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.LocalTokyoTokens
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
+
+private fun friendlyThreadTitle(thread: MeshThreadCloud?): String {
+    if (thread == null) return "All Computers"
+    return when {
+        thread.id == DEFAULT_ALL_HANDS_THREAD_ID &&
+            thread.title.equals("All Hands on Deck", ignoreCase = true) -> "All Computers"
+        thread.id == DEFAULT_JARVIS_THREAD_ID &&
+            thread.title.equals("Jarvis Command", ignoreCase = true) -> "Jarvis"
+        else -> thread.title
+    }
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -130,6 +136,7 @@ fun RoomScreen(
     onStopSpeaking: () -> Unit,
     onRescanDiscovery: () -> Unit,
     onRunWidget: (DynamicWidgetCloud) -> Unit,
+    onOpenSettings: () -> Unit,
     onShowToast: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -138,12 +145,9 @@ fun RoomScreen(
     val isImeVisible = WindowInsets.isImeVisible
 
     var draft by rememberSaveable { mutableStateOf("") }
-    var showThreadsSheet by remember { mutableStateOf(false) }
-    var showTargetsSheet by remember { mutableStateOf(false) }
+    var showChatPickerSheet by remember { mutableStateOf(false) }
     var showNewThreadDialog by remember { mutableStateOf(false) }
-    var showDiagnosticsSheet by remember { mutableStateOf(false) }
     var showWidgetsSheet by remember { mutableStateOf(false) }
-    var scanBannerDismissed by rememberSaveable { mutableStateOf(false) }
 
     val listState = rememberLazyListState()
 
@@ -151,18 +155,12 @@ fun RoomScreen(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) onStartVoiceCommand()
-        else onShowToast("Microphone permission required for voice commands")
+        else onShowToast("Microphone permission is needed for voice")
     }
 
     LaunchedEffect(state.activeThreadMessages.size, state.activeThreadId, isImeVisible) {
         if (state.activeThreadMessages.isNotEmpty()) {
             listState.animateScrollToItem(state.activeThreadMessages.size - 1)
-        }
-    }
-
-    LaunchedEffect(state.isScanning) {
-        if (state.isScanning) {
-            scanBannerDismissed = false
         }
     }
 
@@ -172,182 +170,108 @@ fun RoomScreen(
     val threadList = remember(state.threads) {
         state.threads.ifEmpty {
             listOf(
-                MeshThreadCloud(id = DEFAULT_ALL_HANDS_THREAD_ID, title = "All Hands on Deck", mode = ThreadMode.ALL_HANDS.name),
-                MeshThreadCloud(id = DEFAULT_JARVIS_THREAD_ID, title = "Jarvis Command", mode = ThreadMode.JARVIS.name)
+                MeshThreadCloud(id = DEFAULT_ALL_HANDS_THREAD_ID, title = "All Computers", mode = ThreadMode.ALL_HANDS.name),
+                MeshThreadCloud(id = DEFAULT_JARVIS_THREAD_ID, title = "Jarvis", mode = ThreadMode.JARVIS.name)
             )
         }
     }
     val activeThread = state.activeThread ?: threadList.firstOrNull { it.id == state.activeThreadId }
+    val isJarvisMode = activeThread?.resolvedMode() == ThreadMode.JARVIS
 
     Column(modifier = modifier.fillMaxSize()) {
-        // Single ultra-clean 48dp context & routing bar
+        // ONE clean, familiar chat header bar (Title ▾ on left, + and Settings on right)
         Surface(
-            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f),
+            color = MaterialTheme.colorScheme.surface,
             modifier = Modifier.fillMaxWidth()
         ) {
             Column {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 10.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                        .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    // Context / Thread selector pill
-                    val isDm = activeThread?.resolvedMode() == ThreadMode.AGENT_DM
-                    val isJarvis = activeThread?.resolvedMode() == ThreadMode.JARVIS
-                    val threadAccent = when {
-                        isJarvis -> MaterialTheme.colorScheme.secondary
-                        isDm -> tokens.working
-                        else -> MaterialTheme.colorScheme.primary
-                    }
-
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                         modifier = Modifier
                             .weight(1f, fill = false)
                             .minimumInteractiveComponentSize()
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(tokens.consoleSurface)
-                            .border(1.dp, tokens.border, RoundedCornerShape(999.dp))
-                            .clickable { showThreadsSheet = true }
-                            .padding(horizontal = 11.dp, vertical = 7.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { showChatPickerSheet = true }
+                            .padding(horizontal = 6.dp, vertical = 6.dp)
                             .testTag("thread_switcher_button")
                     ) {
-                        if (isDm) {
-                            Icon(
-                                imageVector = Icons.Filled.SwapHoriz,
-                                contentDescription = null,
-                                tint = threadAccent,
-                                modifier = Modifier.size(14.dp)
-                            )
-                        } else if (isJarvis) {
-                            Icon(
-                                imageVector = Icons.Filled.AutoAwesome,
-                                contentDescription = null,
-                                tint = threadAccent,
-                                modifier = Modifier.size(14.dp)
-                            )
-                        }
-                        Text(
-                            text = activeThread?.title ?: "All Hands",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Icon(
-                            imageVector = Icons.Filled.KeyboardArrowDown,
-                            contentDescription = "Switch context",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-
-                    // Target node selector pill (hidden inside Jarvis Command)
-                    if (!isJarvis) {
-                        val anyBusy = configuredAgents.any { state.runtimeStates[it.slotIndex]?.isWorking == true }
-                        val anyOnline = configuredAgents.any { state.runtimeStates[it.slotIndex]?.isOnline == true }
-                        val targetDotColor = when {
-                            anyBusy -> tokens.working
-                            anyOnline -> tokens.online
-                            else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
-                        }
-                        val targetSummary = when {
-                            state.selectedTargets.isEmpty() -> "To: All"
-                            state.selectedTargets.size == 1 -> "To: ${state.selectedTargets.first()}"
-                            else -> "To: ${state.selectedTargets.size} nodes"
-                        }
-
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(
-                                    if (state.selectedTargets.isNotEmpty()) {
-                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
-                                    } else {
-                                        tokens.consoleSurface
-                                    }
-                                )
-                                .border(
-                                    1.dp,
-                                    if (state.selectedTargets.isNotEmpty()) MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
-                                    else tokens.border,
-                                    RoundedCornerShape(999.dp)
-                                )
-                                .clickable { showTargetsSheet = true }
-                                .padding(horizontal = 10.dp, vertical = 7.dp)
-                                .testTag("target_picker_button")
-                        ) {
-                            AnimatedStatusDot(color = targetDotColor, pulsing = anyBusy)
+                        Column(modifier = Modifier.weight(1f, fill = false)) {
                             Text(
-                                text = targetSummary,
-                                style = MaterialTheme.typography.labelMedium,
+                                text = friendlyThreadTitle(activeThread),
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onSurface,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            Icon(
-                                imageVector = Icons.Filled.KeyboardArrowDown,
-                                contentDescription = "Choose recipient nodes",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(15.dp)
-                            )
+                            if (!isJarvisMode && state.selectedTargets.isNotEmpty()) {
+                                Text(
+                                    text = "To: ${state.selectedTargets.joinToString(", ")}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
-                    }
-
-                    Spacer(modifier = Modifier.weight(1f))
-
-                    if (state.widgets.isNotEmpty()) {
-                        IconButton(
-                            onClick = { showWidgetsSheet = true },
-                            modifier = Modifier.testTag("widgets_menu_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Bolt,
-                                contentDescription = "Quick macros",
-                                tint = MaterialTheme.colorScheme.secondary,
-                                modifier = Modifier.size(19.dp)
-                            )
-                        }
-                    }
-
-                    if (state.bootSteps.isNotEmpty() || state.isScanning) {
-                        IconButton(
-                            onClick = { showDiagnosticsSheet = true },
-                            modifier = Modifier.testTag("scan_diagnostics_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Radar,
-                                contentDescription = "Discovery log",
-                                tint = if (state.isScanning) tokens.working else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(19.dp)
-                            )
-                        }
-                    }
-
-                    IconButton(
-                        onClick = { showNewThreadDialog = true },
-                        modifier = Modifier.testTag("new_context_button")
-                    ) {
                         Icon(
-                            imageVector = Icons.Filled.Add,
-                            contentDescription = stringResource(R.string.action_new_chat),
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(21.dp)
+                            imageVector = Icons.Filled.KeyboardArrowDown,
+                            contentDescription = "Switch chat or computers",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
                         )
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (state.widgets.isNotEmpty()) {
+                            IconButton(
+                                onClick = { showWidgetsSheet = true },
+                                modifier = Modifier.testTag("widgets_menu_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Bolt,
+                                    contentDescription = "Quick actions",
+                                    tint = MaterialTheme.colorScheme.secondary
+                                )
+                            }
+                        }
+
+                        IconButton(
+                            onClick = { showNewThreadDialog = true },
+                            modifier = Modifier.testTag("new_context_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Add,
+                                contentDescription = stringResource(R.string.action_new_chat),
+                                tint = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+
+                        IconButton(
+                            onClick = onOpenSettings,
+                            modifier = Modifier.testTag("open_settings_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Settings,
+                                contentDescription = "Settings",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
                 HorizontalDivider(thickness = 1.dp, color = tokens.border)
             }
         }
 
-        // Ephemeral 1-line banners ONLY while active (0dp height when idle)
+        // Only visible while Jarvis is actively listening/speaking/thinking (0dp when idle)
         JarvisActiveStatusBanner(
             isListening = state.jarvisListening,
             isSpeaking = state.jarvisSpeaking,
@@ -357,15 +281,7 @@ fun RoomScreen(
             onStopSpeaking = onStopSpeaking
         )
 
-        if (!scanBannerDismissed) {
-            ScanningProgressBanner(
-                isScanning = state.isScanning,
-                steps = state.bootSteps,
-                onOpenDetails = { showDiagnosticsSheet = true },
-                onDismiss = { scanBannerDismissed = true }
-            )
-        }
-
+        // Slim control bar only inside an autonomous computer-to-computer chat
         if (activeThread != null && activeThread.resolvedMode() == ThreadMode.AGENT_DM) {
             Surface(
                 color = tokens.working.copy(alpha = 0.10f),
@@ -392,7 +308,7 @@ fun RoomScreen(
                     ) {
                         Icon(
                             imageVector = if (activeThread.paused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
-                            contentDescription = if (activeThread.paused) "Resume DM" else "Pause DM",
+                            contentDescription = if (activeThread.paused) "Resume chat" else "Pause chat",
                             tint = tokens.working,
                             modifier = Modifier.size(18.dp)
                         )
@@ -401,7 +317,7 @@ fun RoomScreen(
             }
         }
 
-        // Main Chat Viewport — owns the majority of the screen
+        // Main Chat Area
         if (state.activeThreadMessages.isEmpty()) {
             Box(
                 modifier = Modifier
@@ -412,23 +328,23 @@ fun RoomScreen(
             ) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.widthIn(max = 320.dp)
+                    modifier = Modifier.widthIn(max = 300.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Forum,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.65f),
-                        modifier = Modifier.size(38.dp)
+                        tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
+                        modifier = Modifier.size(36.dp)
                     )
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
-                        text = activeThread?.title ?: stringResource(R.string.room_empty_title),
+                        text = stringResource(R.string.room_empty_title),
                         style = MaterialTheme.typography.titleMedium,
                         textAlign = TextAlign.Center
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Send a message below, tap the mic to talk to Jarvis, or switch nodes at the top.",
+                        text = stringResource(R.string.room_empty_subtitle),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center
@@ -471,11 +387,11 @@ fun RoomScreen(
             }
         }
 
-        // Clean, spacious, high-visibility message composer
+        // Message Composer
         val targetDisplay = when {
-            activeThread?.resolvedMode() == ThreadMode.JARVIS -> "Jarvis"
+            isJarvisMode -> "Jarvis"
             state.selectedTargets.isNotEmpty() -> state.selectedTargets.joinToString(", ")
-            else -> "all hands"
+            else -> "everyone"
         }
 
         Surface(
@@ -526,7 +442,7 @@ fun RoomScreen(
                                 Icon(
                                     imageVector = Icons.Filled.Mic,
                                     contentDescription = stringResource(R.string.action_jarvis_voice),
-                                    tint = if (state.jarvisListening) tokens.online else MaterialTheme.colorScheme.secondary
+                                    tint = if (state.jarvisListening) tokens.online else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
 
@@ -601,40 +517,26 @@ fun RoomScreen(
         }
     }
 
-    if (showThreadsSheet) {
-        ConversationsBottomSheet(
+    if (showChatPickerSheet) {
+        ChatAndRecipientsSheet(
             threads = threadList,
             activeThreadId = state.activeThreadId,
-            onSelectThread = { id ->
-                onSelectThread(id)
-                showThreadsSheet = false
-            },
-            onTogglePaused = onToggleThreadPaused,
-            onDeleteThread = onDeleteThread,
-            onCreateNew = {
-                showThreadsSheet = false
-                showNewThreadDialog = true
-            },
-            onDismiss = { showThreadsSheet = false }
-        )
-    }
-
-    if (showTargetsSheet) {
-        TargetNodesBottomSheet(
+            isJarvisMode = isJarvisMode,
             configuredAgents = configuredAgents,
             runtimeStates = state.runtimeStates,
             selectedTargets = state.selectedTargets,
+            onSelectThread = { id ->
+                onSelectThread(id)
+                showChatPickerSheet = false
+            },
             onToggleTarget = onToggleTarget,
-            onDismiss = { showTargetsSheet = false }
-        )
-    }
-
-    if (showDiagnosticsSheet) {
-        BootDiagnosticsSheet(
-            steps = state.bootSteps,
-            isScanning = state.isScanning,
-            onRescan = onRescanDiscovery,
-            onDismiss = { showDiagnosticsSheet = false }
+            onTogglePaused = onToggleThreadPaused,
+            onDeleteThread = onDeleteThread,
+            onCreateNew = {
+                showChatPickerSheet = false
+                showNewThreadDialog = true
+            },
+            onDismiss = { showChatPickerSheet = false }
         )
     }
 
@@ -660,10 +562,15 @@ fun RoomScreen(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ConversationsBottomSheet(
+private fun ChatAndRecipientsSheet(
     threads: List<MeshThreadCloud>,
     activeThreadId: String,
+    isJarvisMode: Boolean,
+    configuredAgents: List<AgentSlotEntity>,
+    runtimeStates: Map<Int, AgentRuntimeState>,
+    selectedTargets: Set<String>,
     onSelectThread: (String) -> Unit,
+    onToggleTarget: (String) -> Unit,
     onTogglePaused: (String) -> Unit,
     onDeleteThread: (String) -> Unit,
     onCreateNew: () -> Unit,
@@ -679,7 +586,7 @@ private fun ConversationsBottomSheet(
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -687,35 +594,29 @@ private fun ConversationsBottomSheet(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = "Contexts & DMs",
+                    text = "Chats",
                     style = MaterialTheme.typography.titleLarge
                 )
                 Button(onClick = onCreateNew) {
                     Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("New Context")
+                    Text("New Chat")
                 }
             }
 
             threads.forEach { thread ->
                 val selected = thread.id == activeThreadId
                 val isDm = thread.resolvedMode() == ThreadMode.AGENT_DM
-                val isJarvis = thread.resolvedMode() == ThreadMode.JARVIS
                 val isDefault = thread.id == DEFAULT_ALL_HANDS_THREAD_ID || thread.id == DEFAULT_JARVIS_THREAD_ID
-                val accent = when {
-                    isJarvis -> MaterialTheme.colorScheme.secondary
-                    isDm -> tokens.working
-                    else -> MaterialTheme.colorScheme.primary
-                }
 
                 Surface(
-                    color = if (selected) accent.copy(alpha = 0.16f) else tokens.consoleSurface,
+                    color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else tokens.consoleSurface,
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .border(
                             1.dp,
-                            if (selected) accent else tokens.border,
+                            if (selected) MaterialTheme.colorScheme.primary else tokens.border,
                             RoundedCornerShape(12.dp)
                         )
                         .clip(RoundedCornerShape(12.dp))
@@ -731,17 +632,17 @@ private fun ConversationsBottomSheet(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = thread.title,
+                                text = friendlyThreadTitle(thread),
                                 style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.onSurface,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                             val sub = when {
-                                isDm -> "DM (${thread.participants.joinToString(" ↔ ")}) · ${thread.autoRelayTurns} turns left"
-                                isJarvis -> "Direct Jarvis orchestration & live reshape"
-                                thread.participants.isNotEmpty() -> "Squad: ${thread.participants.joinToString(", ")}"
-                                else -> "Broadcast to all active nodes"
+                                isDm -> "Computer DM · ${thread.participants.joinToString(" ↔ ")}"
+                                thread.resolvedMode() == ThreadMode.JARVIS -> "Talk directly with Jarvis AI"
+                                thread.participants.isNotEmpty() -> thread.participants.joinToString(", ")
+                                else -> "Send to all connected computers"
                             }
                             Text(
                                 text = sub,
@@ -756,7 +657,7 @@ private fun ConversationsBottomSheet(
                             IconButton(onClick = { onTogglePaused(thread.id) }) {
                                 Icon(
                                     imageVector = if (thread.paused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
-                                    contentDescription = if (thread.paused) "Resume DM" else "Pause DM",
+                                    contentDescription = if (thread.paused) "Resume" else "Pause",
                                     tint = tokens.working
                                 )
                             }
@@ -766,7 +667,7 @@ private fun ConversationsBottomSheet(
                             IconButton(onClick = { onDeleteThread(thread.id) }) {
                                 Icon(
                                     imageVector = Icons.Filled.DeleteOutline,
-                                    contentDescription = "Delete conversation",
+                                    contentDescription = "Delete chat",
                                     tint = tokens.offline
                                 )
                             }
@@ -774,110 +675,69 @@ private fun ConversationsBottomSheet(
                             Icon(
                                 imageVector = Icons.Filled.Check,
                                 contentDescription = "Active",
-                                tint = accent
+                                tint = MaterialTheme.colorScheme.primary
                             )
                         }
                     }
                 }
             }
-            Spacer(modifier = Modifier.height(16.dp))
-        }
-    }
-}
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun TargetNodesBottomSheet(
-    configuredAgents: List<AgentSlotEntity>,
-    runtimeStates: Map<Int, AgentRuntimeState>,
-    selectedTargets: Set<String>,
-    onToggleTarget: (String) -> Unit,
-    onDismiss: () -> Unit
-) {
-    val tokens = LocalTokyoTokens.current
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surface
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Text(
-                text = "Send Messages To",
-                style = MaterialTheme.typography.titleLarge
-            )
-
-            val allSelected = selectedTargets.isEmpty()
-            Surface(
-                color = if (allSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f) else tokens.consoleSurface,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(
-                        1.dp,
-                        if (allSelected) MaterialTheme.colorScheme.primary else tokens.border,
-                        RoundedCornerShape(12.dp)
-                    )
-                    .clip(RoundedCornerShape(12.dp))
-                    .clickable {
-                        onToggleTarget("@all")
-                        onDismiss()
-                    }
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("All Hands", style = MaterialTheme.typography.titleSmall)
-                        Text(
-                            text = "Every connected Hermes node receives your prompt",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    if (allSelected) {
-                        Icon(
-                            imageVector = Icons.Filled.Check,
-                            contentDescription = "Selected",
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                }
-            }
-
-            if (configuredAgents.isEmpty()) {
+            if (!isJarvisMode && configuredAgents.isNotEmpty()) {
+                HorizontalDivider(color = tokens.border)
                 Text(
-                    text = "No individual Hermes nodes discovered yet. Check the Nodes tab to auto-scan or add one.",
-                    style = MaterialTheme.typography.bodySmall,
+                    text = "Reply Filter",
+                    style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-            } else {
+
+                val allSelected = selectedTargets.isEmpty()
+                Surface(
+                    color = if (allSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else tokens.consoleSurface,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(
+                            1.dp,
+                            if (allSelected) MaterialTheme.colorScheme.primary else tokens.border,
+                            RoundedCornerShape(12.dp)
+                        )
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { onToggleTarget("@all") }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Everyone", style = MaterialTheme.typography.bodyMedium)
+                        if (allSelected) {
+                            Icon(
+                                imageVector = Icons.Filled.Check,
+                                contentDescription = "Selected",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
+
                 configuredAgents.forEach { slot ->
                     val runtime = runtimeStates[slot.slotIndex]
-                    val accent = tokens.agentPalette[slot.colorIndex % tokens.agentPalette.size]
                     val isSelected = selectedTargets.any { it.equals(slot.nickname, ignoreCase = true) }
                     val dotColor = when {
                         runtime?.isWorking == true -> tokens.working
                         runtime?.isOnline == true -> tokens.online
                         else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
                     }
-
                     Surface(
-                        color = if (isSelected) accent.copy(alpha = 0.16f) else tokens.consoleSurface,
+                        color = if (isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else tokens.consoleSurface,
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .fillMaxWidth()
                             .border(
                                 1.dp,
-                                if (isSelected) accent else tokens.border,
+                                if (isSelected) MaterialTheme.colorScheme.primary else tokens.border,
                                 RoundedCornerShape(12.dp)
                             )
                             .clip(RoundedCornerShape(12.dp))
@@ -886,32 +746,28 @@ private fun TargetNodesBottomSheet(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             AnimatedStatusDot(color = dotColor, pulsing = runtime?.isWorking == true)
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(slot.nickname, style = MaterialTheme.typography.titleSmall)
-                                val hostText = runtime?.lastSeenHost ?: slot.tailscaleIp.ifBlank { "Tailscale node" }
-                                val pingText = runtime?.pingMs?.let { " · ${it}ms" }.orEmpty()
-                                Text(
-                                    text = "$hostText$pingText",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
+                            Text(
+                                text = slot.nickname,
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.weight(1f)
+                            )
                             if (isSelected) {
                                 Icon(
                                     imageVector = Icons.Filled.Check,
                                     contentDescription = "Selected",
-                                    tint = accent
+                                    tint = MaterialTheme.colorScheme.primary
                                 )
                             }
                         }
                     }
                 }
             }
+
             Spacer(modifier = Modifier.height(16.dp))
         }
     }
@@ -931,7 +787,7 @@ private fun NewConversationDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Start Fresh Context / DM") },
+        title = { Text("New Chat") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
@@ -941,28 +797,28 @@ private fun NewConversationDialog(
                     FilterChip(
                         selected = mode == ThreadMode.ALL_HANDS,
                         onClick = { mode = ThreadMode.ALL_HANDS },
-                        label = { Text("All Hands") }
+                        label = { Text("All Computers") }
                     )
                     FilterChip(
                         selected = mode == ThreadMode.MULTI_SELECT,
                         onClick = { mode = ThreadMode.MULTI_SELECT },
-                        label = { Text("Squad") }
+                        label = { Text("Group") }
                     )
                     FilterChip(
                         selected = mode == ThreadMode.AGENT_DM,
                         onClick = { mode = ThreadMode.AGENT_DM },
-                        label = { Text("Agent DM") }
+                        label = { Text("Direct DM") }
                     )
                 }
 
                 OutlinedTextField(
                     value = title,
                     onValueChange = { title = it },
-                    label = { Text("Context Name (optional)") },
+                    label = { Text("Chat Name (optional)") },
                     placeholder = {
                         Text(
-                            if (mode == ThreadMode.AGENT_DM) "e.g. P920 <-> Laptop Debug"
-                            else "e.g. Fresh Refactor Session"
+                            if (mode == ThreadMode.AGENT_DM) "e.g. P920 & Laptop"
+                            else "e.g. Project Help"
                         )
                     },
                     singleLine = true,
@@ -971,13 +827,13 @@ private fun NewConversationDialog(
 
                 if (mode != ThreadMode.ALL_HANDS) {
                     Text(
-                        text = if (mode == ThreadMode.AGENT_DM) "Pick 2 Hermes nodes for direct DM:"
-                        else "Select participating Hermes nodes:",
+                        text = if (mode == ThreadMode.AGENT_DM) "Pick 2 computers to talk to each other:"
+                        else "Pick computers for this chat:",
                         style = MaterialTheme.typography.labelMedium
                     )
                     if (availableAgents.isEmpty()) {
                         Text(
-                            text = "No named nodes configured yet — add nodes on the Nodes tab or enter names later.",
+                            text = "No computers connected yet. Check the Computers tab to scan or add one.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -1008,7 +864,7 @@ private fun NewConversationDialog(
 
                 if (mode == ThreadMode.AGENT_DM) {
                     Text(
-                        text = "Auto-Relay Turn Budget: ${turnBudget.roundToInt()} turns",
+                        text = "Replies between computers: ${turnBudget.roundToInt()}",
                         style = MaterialTheme.typography.labelSmall
                     )
                     Slider(
@@ -1021,8 +877,8 @@ private fun NewConversationDialog(
                 OutlinedTextField(
                     value = starterPrompt,
                     onValueChange = { starterPrompt = it },
-                    label = { Text("Starter Prompt (optional)") },
-                    placeholder = { Text("Kick off this fresh context…") },
+                    label = { Text("First Message (optional)") },
+                    placeholder = { Text("Say hello or ask a question…") },
                     maxLines = 3,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -1034,9 +890,9 @@ private fun NewConversationDialog(
                     val participants = if (mode == ThreadMode.ALL_HANDS) emptyList() else chosenAgents.toList()
                     val resolvedTitle = title.trim().ifBlank {
                         when (mode) {
-                            ThreadMode.ALL_HANDS -> "Fresh All Hands"
-                            ThreadMode.AGENT_DM -> "DM: ${participants.joinToString(" ↔ ").ifBlank { "Agents" }}"
-                            ThreadMode.MULTI_SELECT -> participants.joinToString(", ").ifBlank { "Squad Chat" }
+                            ThreadMode.ALL_HANDS -> "All Computers"
+                            ThreadMode.AGENT_DM -> participants.joinToString(" ↔ ").ifBlank { "Computer DM" }
+                            ThreadMode.MULTI_SELECT -> participants.joinToString(", ").ifBlank { "Group Chat" }
                             ThreadMode.JARVIS -> "Jarvis"
                         }
                     }

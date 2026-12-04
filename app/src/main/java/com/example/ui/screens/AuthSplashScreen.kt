@@ -201,7 +201,7 @@ fun AuthSplashScreen(
                 ) {
                     RowTextWithIcon(
                         icon = Icons.Filled.RecordVoiceOver,
-                        text = "Jarvis boots Tailscale discovery, bridges your ThinkStation P920 & laptops, and unlocks live UI reshaping.",
+                        text = "Sign in to chat with your computers and Jarvis AI.",
                         tint = MaterialTheme.colorScheme.primary
                     )
 

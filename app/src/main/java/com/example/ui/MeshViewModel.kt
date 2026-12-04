@@ -255,7 +255,7 @@ class MeshViewModel(
             // Ensure default threads exist
             cloudRepository.upsertThread(
                 threadId = DEFAULT_ALL_HANDS_THREAD_ID,
-                title = "All Hands on Deck",
+                title = "All Computers",
                 mode = ThreadMode.ALL_HANDS.name,
                 participants = emptyList(),
                 autoRelayTurns = 0,
@@ -263,7 +263,7 @@ class MeshViewModel(
             )
             cloudRepository.upsertThread(
                 threadId = DEFAULT_JARVIS_THREAD_ID,
-                title = "Jarvis Command",
+                title = "Jarvis",
                 mode = ThreadMode.JARVIS.name,
                 participants = emptyList(),
                 autoRelayTurns = 0,
@@ -279,7 +279,7 @@ class MeshViewModel(
         }
         viewModelScope.launch {
             if (meshRepository.settings.value.jarvisAutoBoot) {
-                runJarvisAutoDiscovery()
+                runJarvisAutoDiscovery(speakProgress = false)
             }
         }
     }
@@ -404,7 +404,7 @@ class MeshViewModel(
         }
     }
 
-    fun runJarvisAutoDiscovery() {
+    fun runJarvisAutoDiscovery(speakProgress: Boolean = false) {
         viewModelScope.launch {
             bootStepsFlow.value = emptyList()
             meshRepository.runAutonomousBootDiscovery(
@@ -418,7 +418,9 @@ class MeshViewModel(
                 },
                 onSpeakProgress = { line ->
                     jarvisLastLineFlow.value = line
-                    voiceEngine.speak(line, flush = false)
+                    if (speakProgress) {
+                        voiceEngine.speak(line, flush = false)
+                    }
                 }
             )
             // Sync discovered slots to Firestore
