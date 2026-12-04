@@ -240,15 +240,17 @@ class Room:
             pass
 
     async def connect(self, client):
-        if client.request.headers.get("Origin"):
+        path = urlsplit(client.request.path).path
+        if client.request.headers.get("Origin") or path == "/ws/android":
             await self.browser(client)
         else:
             await self.bridge(client)
 
 
 class Web:
-    def __init__(self, history, ui, ws_port):
+    def __init__(self, history, ui, ws_port, android_apk=None):
         self.history = history
+        self.android_apk = android_apk
         self.ui = ui.replace(b"__HERMES_WS_PORT__", str(ws_port or "").encode("ascii"))
 
     def response(self, path):
@@ -258,6 +260,11 @@ class Web:
             messages = self.history.snapshot()
             body = json.dumps({"messages": messages, "count": len(messages)}).encode("utf-8")
             return HTTPStatus.OK, "application/json", body
+        if path == "/download/hermes-mesh.apk" and self.android_apk is not None:
+            try:
+                return HTTPStatus.OK, "application/vnd.android.package-archive", self.android_apk.read_bytes()
+            except OSError:
+                LOG.warning("Android package is unavailable")
         if path == "/health":
             return HTTPStatus.OK, "text/plain; charset=utf-8", b"ok\n"
         return HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"Not found\n"
@@ -287,7 +294,7 @@ def handshake(host, port, web=None, proxy_origin=None, tailscale_user=None):
             return connection.respond(HTTPStatus.FORBIDDEN, "This room is private\n")
 
         path = urlsplit(request.path).path
-        if path not in {"/ws", "/"} or not request.headers.get("Upgrade"):
+        if path not in {"/ws", "/ws/android", "/"} or not request.headers.get("Upgrade"):
             if web is None:
                 return connection.respond(HTTPStatus.NOT_FOUND, "WebSocket endpoint: /ws\n")
             status, content_type, body = web.response(path)
@@ -322,7 +329,7 @@ async def run(args, ui, history):
     room = Room(history, args.agent)
     proxy_mode = args.proxy_origin is not None
     ws_port = args.port if proxy_mode else (args.ws_port or args.port + 1)
-    web = Web(history, ui, None if proxy_mode else ws_port)
+    web = Web(history, ui, None if proxy_mode else ws_port, args.android_apk)
     process_request = handshake(
         args.host, args.port, web if proxy_mode else None, args.proxy_origin, args.tailscale_user,
     )
@@ -352,7 +359,10 @@ def main():
     parser.add_argument("--agent", action="append", default=[], help="Known bridge name. Repeat per agent.")
     parser.add_argument("--proxy-origin", help="Serve HTTP and WebSockets on one loopback port behind this origin")
     parser.add_argument("--tailscale-user", default=os.environ.get("HERMES_CHAT_TAILSCALE_USER"))
+    parser.add_argument("--android-apk", type=Path, help="Serve this APK to the authorized Tailscale account")
     args = parser.parse_args()
+    if args.android_apk is not None and not args.proxy_origin:
+        parser.error("Android downloads require private proxy mode")
     if args.proxy_origin:
         if args.host != "127.0.0.1" or args.ws_port is not None or not args.tailscale_user:
             parser.error("proxy mode requires loopback, one port, and an allowed Tailscale user")

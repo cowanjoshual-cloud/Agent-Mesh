@@ -105,6 +105,30 @@ class MeshTest(unittest.IsolatedAsyncioTestCase):
                     self.fail("unauthorized socket connected")
             self.assertEqual(blocked.exception.response.status_code, 403)
 
+    async def test_android_socket_joins_the_same_room(self):
+        android = self.url + "/android"
+        with self.assertRaises(InvalidStatus) as blocked:
+            async with connect(android):
+                self.fail("unauthorized Android client connected")
+        self.assertEqual(blocked.exception.response.status_code, 403)
+        async with self.browser() as browser, self.agent() as alpha:
+            await receive(browser)
+            await send(alpha, type="presence", name="Alpha")
+            await receive(browser)
+            async with connect(android, additional_headers=OWNER) as mobile:
+                snapshot = await receive(mobile)
+                self.assertTrue(snapshot["participants"][0]["online"])
+                await send(mobile, sender="Android", target="Alpha", body="Hello from Android")
+                prompt = await receive(mobile)
+                request = await receive(alpha)
+                self.assertEqual(request["id"], prompt["id"])
+                self.assertEqual((await receive(browser))["body"], "Hello from Android")
+                await send(alpha, type="reply", reply_to=prompt["id"], body="Hello phone")
+                reply = await receive(mobile)
+                self.assertEqual(reply["reply_to"], prompt["id"])
+                self.assertEqual(reply["body"], "Hello phone")
+                self.assertEqual((await receive(mobile))["status"], "replied")
+
     async def test_duplicate_name_cannot_answer_for_the_agent(self):
         async with self.browser() as browser, self.agent() as alpha, self.agent() as duplicate:
             await receive(browser)

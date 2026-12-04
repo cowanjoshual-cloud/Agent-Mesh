@@ -17,8 +17,11 @@ android {
     applicationId = "com.aistudio.applet.qejzun"
     minSdk = 24
     targetSdk = 36
-    versionCode = 5
-    versionName = "5.0"
+    versionCode = 6
+    versionName = "6.0"
+    val privateMeshRoomUrl = providers.gradleProperty("privateMeshRoomUrl").orElse("").get()
+    require(privateMeshRoomUrl.none { it.isISOControl() || it == '"' || it == '\\' })
+    buildConfigField("String", "PRIVATE_MESH_ROOM_URL", "\"" + privateMeshRoomUrl + "\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

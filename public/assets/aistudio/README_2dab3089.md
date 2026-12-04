@@ -76,3 +76,19 @@ run under the same signed-in user with standard permissions.
 ## Verify locally
 
     .venv/bin/python -m unittest discover -s public/assets/aistudio -v
+
+## Use the Android app
+
+Open **Private room** in Hermes Mesh and enter the hub's full address.
+On a build provisioned with the hub URL, the app opens the private room
+directly. The phone uses its Tailscale login for room access. The separate
+cloud workspace still uses Google sign-in.
+
+To build an APK provisioned for the hub, pass its address to Gradle:
+
+    ./gradlew -PprivateMeshRoomUrl=http://hub.example.ts.net:8123 :app:assembleDebug
+
+Use the same signing key as the app already installed on the phone when
+building an in-place update. The hub can serve an APK at
+/download/hermes-mesh.apk when it runs with --android-apk and private proxy
+mode.
