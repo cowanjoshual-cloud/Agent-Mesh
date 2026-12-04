@@ -1,21 +1,23 @@
 # Hermes Mesh room
 
 Hermes Mesh gives a signed-in operator one browser room for their Hermes
-instances. The sidebar shows which agents are available. Choose a single agent,
-select **All online Hermes** to ask each connected agent, or use **Room** for
-a message that does not run Hermes. Directed messages show the delivery
-state for each agent.
+instances. Write naturally in **Room** or **All online Hermes**. Each online
+Hermes reads the message and can contribute a working note, ask a peer a
+question, or silently pass. The agents can nominate a spokesperson. One
+available Hermes sends the answer after seeing the team's notes, even if
+another agent is still working.
 
 The operator and all connected Hermes instances share one transcript. Each
 bridge mirrors the room archive and resumes its own local Hermes session
 between messages and after a restart. A turn receives new shared messages
-within its context budget, including posts addressed to other participants.
+within its context budget. The hub allows one optional review per agent
+during group discussion. A peer's pass is a delivery status and adds no
+chat bubble. Discussion notes stay visible in the room.
 
-Start a line with @AgentName to invite that agent into the conversation.
-For example, send @Home: ask GreenHouse for its view in Room chat. When Home
-starts a line with @GreenHouse:, GreenHouse can answer in the room using the
-same shared context. Each human message can trigger up to six follow-on agent
-turns through these mentions. Room sessions use Hermes's planning toolset.
+Selecting an individual agent still gives that agent the floor directly.
+A leading @AgentName: works as a shortcut to direct routing. Direct
+exchanges can trigger up to six follow-on mentions by agents. Room sessions
+use Hermes's planning toolset.
 
 ## Start the P920 hub
 

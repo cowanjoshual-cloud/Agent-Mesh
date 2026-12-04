@@ -5,6 +5,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
@@ -61,7 +62,7 @@ class MeshTest(unittest.IsolatedAsyncioTestCase):
             await send(beta, type="presence", name="Beta")
             self.assertTrue(all(agent["online"] for agent in (await receive(browser))["participants"]))
 
-            await send(browser, sender="Operator", target="@agents", body="First question")
+            await send(browser, sender="Operator", target="@all", body="@Alpha: First question\n@Beta: First question")
             question = await receive(browser)
             first = question["id"]
             self.assertEqual(question["delivery"], {"Alpha": "waiting", "Beta": "waiting"})
@@ -81,7 +82,7 @@ class MeshTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(request["target"], "Alpha")
             self.assertEqual(request["id"], question["id"])
             self.assertEqual(request["context"], [
-                {"sender": "Operator", "body": "First question"},
+                {"sender": "Operator", "body": "@Alpha: First question\n@Beta: First question"},
                 {"sender": "Alpha", "body": "Alpha answer"},
             {"sender": "Beta", "body": "Beta answer"},
             ])
@@ -157,6 +158,88 @@ class MeshTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(reopened.events_after(0)[0]["body"], "0")
         finally:
             reopened.close()
+
+    async def next_where(self, socket, predicate):
+        async with asyncio.timeout(3):
+            while True:
+                data = await receive(socket)
+                if predicate(data):
+                    return data
+
+    async def group_setup(self, browser, alpha, beta):
+        await receive(browser)
+        await send(alpha, type="presence", name="Alpha", room_protocol=3)
+        await self.next_where(alpha, lambda m: m["type"] == "room_roster")
+        await send(beta, type="presence", name="Beta", room_protocol=3)
+        await self.next_where(beta, lambda m: m["type"] == "room_roster")
+        await send(browser, sender="Operator", target="@all", body="Which approach is best?")
+        message = await self.next_where(browser, lambda m: m.get("sender") == "Operator")
+        for peer in (alpha, beta):
+            turn = await self.next_where(peer, lambda m: m["type"] == "request")
+            self.assertEqual(turn["mode"], "consult")
+            self.assertEqual(turn["id"], message["id"])
+        return message
+
+    async def test_room_talk_uses_nominations_and_has_one_spokesperson(self):
+        async with self.browser() as browser, self.agent() as alpha, self.agent() as beta:
+            root = await self.group_setup(browser, alpha, beta)
+            await send(alpha, type="reply", reply_to=root["id"], nominee="Beta", body="The smaller design is safer.")
+            note = await self.next_where(browser, lambda m: m["type"] == "discussion")
+            self.assertEqual(note["sender"], "Alpha")
+            self.assertEqual(note["discussion_of"], root["id"])
+            await send(beta, type="pass", reply_to=root["id"], seen_through=note["sequence"])
+            final = await self.next_where(beta, lambda m: m["type"] == "request")
+            self.assertEqual(final["mode"], "final")
+            self.assertEqual(final["body"], root["body"])
+            await send(beta, type="reply", reply_to=root["id"], body="I recommend the smaller design.")
+            answer = await self.next_where(browser, lambda m: m["type"] == "reply")
+            self.assertEqual(answer["sender"], "Beta")
+            self.assertEqual(answer["reply_to"], root["id"])
+            history = self.history.snapshot()
+            self.assertEqual(history[0]["delivery"], {"Alpha": "contributed", "Beta": "passed"})
+            self.assertEqual(len(history), 3)
+
+    async def test_a_peer_can_reconsider_a_new_working_note_without_a_mention(self):
+        async with self.browser() as browser, self.agent() as alpha, self.agent() as beta:
+            root = await self.group_setup(browser, alpha, beta)
+            await send(alpha, type="pass", reply_to=root["id"], seen_through=root["sequence"])
+            await self.next_where(browser, lambda m: m.get("status") == "passed")
+            await send(beta, type="reply", reply_to=root["id"], nominee="Beta",
+                       body="Alpha, does the smaller design handle failures?")
+            note = await self.next_where(browser, lambda m: m["type"] == "discussion")
+            review = await self.next_where(alpha, lambda m: m["type"] == "request")
+            self.assertEqual(review["mode"], "review")
+            self.assertEqual(review["id"], note["id"])
+            self.assertEqual(review["question"], root["body"])
+            await send(alpha, type="reply", reply_to=review["id"], nominee="Beta",
+                       body="Yes, if retries write the same event ID.", seen_through=note["sequence"])
+            rebuttal = await self.next_where(browser, lambda m: m.get("sender") == "Alpha")
+            self.assertEqual(rebuttal["discussion_of"], root["id"])
+            review_back = await self.next_where(beta, lambda m: m["type"] == "request")
+            self.assertEqual(review_back["mode"], "review")
+            await send(beta, type="pass", reply_to=review_back["id"], seen_through=rebuttal["sequence"])
+            final = await self.next_where(beta, lambda m: m["type"] == "request")
+            self.assertEqual(final["mode"], "final")
+            self.assertEqual(final["id"], root["id"])
+            await send(beta, type="reply", reply_to=final["id"], body="Use the smaller design with stable retry IDs.")
+            answer = await self.next_where(browser, lambda m: m["type"] == "reply")
+            self.assertEqual(answer["reply_to"], root["id"])
+
+    async def test_an_available_peer_can_answer_while_another_is_still_working(self):
+        with patch("server_b59ebc72.SYNTHESIS_GRACE", 0.05):
+            async with self.browser() as browser, self.agent() as alpha, self.agent() as beta:
+                root = await self.group_setup(browser, alpha, beta)
+                await send(alpha, type="reply", reply_to=root["id"], nominee="Beta", body="A useful observation.")
+                await self.next_where(browser, lambda m: m["type"] == "discussion")
+                final = await self.next_where(alpha, lambda m: m["type"] == "request")
+                self.assertEqual(final["mode"], "final")
+                await send(alpha, type="reply", reply_to=root["id"], body="Here is my answer.")
+                await self.next_where(browser, lambda m: m["type"] == "reply")
+                await send(beta, type="reply", reply_to=root["id"], nominee="Beta", body="An extra note.")
+                await self.next_where(browser, lambda m: m["type"] == "discussion")
+                with self.assertRaises(TimeoutError):
+                    await asyncio.wait_for(self.next_where(beta, lambda m: m["type"] == "request"), 0.12)
+                self.assertEqual(sum(m.get("type") == "reply" for m in self.history.snapshot()), 1)
 
     async def test_identity_and_origin_are_required(self):
         for headers, origin in (({}, ORIGIN), (OWNER, "https://elsewhere.example")):

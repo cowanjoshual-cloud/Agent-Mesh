@@ -11,7 +11,7 @@ import shutil
 import sqlite3
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -27,6 +27,8 @@ HISTORY_LIMIT = 200
 MESSAGE_LIMIT = 8000
 SYNC_PAGE = 16
 MAX_HANDOFFS = 6
+SYNTHESIS_GRACE = 18
+GROUP_TARGETS = {"@all", "@room", "@agents"}
 
 
 class History:
@@ -116,8 +118,19 @@ class History:
 
 
 class Exchange:
-    def __init__(self):
+    def __init__(self, root, members=()):
+        self.root = root
+        self.members = members
         self.remaining_handoffs = MAX_HANDOFFS
+        self.votes = {}
+        self.read_through = {}
+        self.latest_note = {}
+        self.reviewed = set()
+        self.attempted = set()
+        self.spokesperson = None
+        self.finished = False
+        self.grace_expired = False
+        self.timer = None
 
 
 class Room:
@@ -127,6 +140,7 @@ class Room:
         self.browsers = set()
         self.agents = {}
         self.session_bridges = set()
+        self.group_bridges = set()
         self.pending = {}
         self.turn_lock = asyncio.Lock()
 
@@ -173,25 +187,33 @@ class Room:
                 selected.append(name)
         return selected
 
-    def start_jobs(self, message, recipients, exchange):
+    def start_jobs(self, message, recipients, exchange, mode="direct", visible=True):
         bridges = {}
         for name in recipients:
             client = self.agents.get(name)
             if client is None:
-                message["delivery"][name] = "offline"
+                if visible:
+                    message["delivery"][name] = "offline"
             else:
-                message["delivery"][name] = "waiting"
-                self.pending[name][message["id"]] = exchange
+                if visible:
+                    message["delivery"][name] = "waiting"
+                self.pending[name][message["id"]] = (exchange, mode)
                 bridges[name] = client
         return bridges
 
     async def dispatch(self, message, bridges):
         for name, client in bridges.items():
+            turn = self.pending.get(name, {}).get(message["id"])
+            if turn is None:
+                continue
+            exchange, mode = turn
             job = {
                 "type": "request", "id": message["id"], "sender": message["sender"],
                 "source_target": message["target"], "target": name, "body": message["body"],
-                "sequence": message["sequence"],
+                "sequence": message["sequence"], "mode": mode,
             }
+            if mode == "review":
+                job["question"] = exchange.root["body"]
             if client not in self.session_bridges:
                 job["context"] = [
                     {"sender": item["sender"], "body": item["body"][:1200]}
@@ -200,6 +222,8 @@ class Room:
                 ]
             if self.agents.get(name) is not client or not await self.send(client, job):
                 self.pending.get(name, {}).pop(message["id"], None)
+                if exchange.spokesperson == name and mode == "final":
+                    exchange.spokesperson = None
                 await self.publish_delivery(message["id"], name, "offline")
 
     async def browser_message(self, client, data):
@@ -210,17 +234,13 @@ class Room:
         if len(body) > MESSAGE_LIMIT:
             await self.send(client, {"type": "room_error", "body": "This message is too long."})
             return
-        mentions = self.mentions(body) if target in {"@all", "@room", "@agents"} else []
+        mentions = self.mentions(body) if target in GROUP_TARGETS else []
+        is_group = target in GROUP_TARGETS and not mentions
         if mentions:
             recipients = mentions
             target = ", ".join(mentions)
-        elif target == "@agents":
-            recipients = list(self.agents)
-            if not recipients:
-                await self.send(client, {"type": "room_error", "body": "No Hermes agents are online."})
-                return
-        elif target in {"@all", "@room"}:
-            recipients = []
+        elif is_group:
+            recipients = [name for name, bridge in self.agents.items() if bridge in self.group_bridges]
         else:
             recipients = [target[:64]]
 
@@ -228,7 +248,8 @@ class Room:
             "id": uuid4().hex, "sender": sender.strip()[:24], "target": target[:192],
             "body": body, "ts": int(time.time()), "delivery": {},
         }
-        bridges = self.start_jobs(message, recipients, Exchange())
+        exchange = Exchange(message, tuple(recipients) if is_group else ())
+        bridges = self.start_jobs(message, recipients, exchange, mode="consult" if is_group else "direct")
         self.history.save(message)
         await self.publish_message(message)
         await self.dispatch(message, bridges)
@@ -260,20 +281,113 @@ class Room:
             cursor = page[-1]["sequence"]
         return True
 
+    def discussing(self, exchange, name):
+        return any(
+            owner is exchange and mode in {"consult", "review"}
+            for owner, mode in self.pending.get(name, {}).values()
+        )
+
+    async def review_notes(self, exchange):
+        if exchange.finished or exchange.spokesperson is not None or exchange.grace_expired:
+            return
+        for name, note in exchange.latest_note.items():
+            if (
+                name not in exchange.reviewed and note["sequence"] > exchange.read_through.get(name, 0)
+                and not self.discussing(exchange, name) and self.agents.get(name) in self.group_bridges
+            ):
+                exchange.reviewed.add(name)
+                await self.dispatch(note, self.start_jobs(note, [name], exchange, mode="review", visible=False))
+
+    async def close_consultation(self, exchange):
+        async with self.turn_lock:
+            exchange.grace_expired = True
+            await self.choose_spokesperson(exchange)
+
+    async def choose_spokesperson(self, exchange):
+        if exchange.finished or exchange.spokesperson is not None or not exchange.votes:
+            return
+        busy = {name for name in exchange.members if self.discussing(exchange, name)}
+        if busy and not exchange.grace_expired:
+            return
+        counts = Counter(exchange.votes.values())
+        candidates = [
+            name for name in (*counts, *exchange.votes)
+            if name not in busy and name not in exchange.attempted and self.agents.get(name) in self.group_bridges
+        ]
+        while candidates and exchange.spokesperson is None:
+            name = max(candidates, key=lambda n: counts[n])
+            exchange.spokesperson = name
+            exchange.attempted.add(name)
+            await self.dispatch(
+                exchange.root, self.start_jobs(exchange.root, [name], exchange, mode="final", visible=False),
+            )
+            candidates = [candidate for candidate in candidates if candidate != name]
+
+    async def accept_consultation(self, exchange, mode, name, reply_to, data):
+        reported = data.get("seen_through")
+        if type(reported) is int:
+            exchange.read_through[name] = max(
+                exchange.read_through.get(name, 0), min(reported, self.history.last_sequence),
+            )
+        if data.get("failed") is True:
+            if mode == "consult":
+                await self.publish_delivery(reply_to, name, "unavailable")
+        elif data.get("type") == "pass":
+            if mode == "consult":
+                await self.publish_delivery(reply_to, name, "passed")
+        else:
+            body = data["body"][:MESSAGE_LIMIT]
+            nominee = data.get("nominee")
+            exchange.votes[name] = nominee if nominee in exchange.members else name
+            note = {
+                "id": uuid4().hex, "type": "discussion", "sender": name, "target": "Team discussion",
+                "body": body, "discussion_of": exchange.root["id"], "ts": int(time.time()), "delivery": {},
+            }
+            self.history.save(note)
+            await self.publish_message(note)
+            if mode == "consult":
+                await self.publish_delivery(reply_to, name, "contributed")
+            for peer in exchange.members:
+                if peer != name:
+                    exchange.latest_note[peer] = note
+            if exchange.timer is None:
+                exchange.timer = asyncio.get_running_loop().call_later(
+                    SYNTHESIS_GRACE, lambda: asyncio.create_task(self.close_consultation(exchange)),
+                )
+        await self.review_notes(exchange)
+        await self.choose_spokesperson(exchange)
+
     async def accept_reply(self, client, name, data):
-        reply_to, body = data.get("reply_to"), data.get("body")
-        if (
-            data.get("type") != "reply" or not isinstance(reply_to, str)
-            or not isinstance(body, str) or not body.strip()
-        ):
+        reply_to, body, kind = data.get("reply_to"), data.get("body"), data.get("type")
+        if not isinstance(reply_to, str) or kind not in {"reply", "pass"}:
             return
-        exchange = self.pending[name].pop(reply_to, None)
-        if exchange is None:
+        turn = self.pending[name].get(reply_to)
+        if turn is None:
             return
+        exchange, mode = turn
+        if kind == "pass":
+            if mode not in {"consult", "review"}:
+                return
+        elif not isinstance(body, str) or not body.strip():
+            return
+        del self.pending[name][reply_to]
+        if mode in {"consult", "review"}:
+            await self.accept_consultation(exchange, mode, name, reply_to, data)
+            return
+
         failed = data.get("failed") is True
+        if mode == "final":
+            if failed:
+                exchange.spokesperson = None
+                await self.choose_spokesperson(exchange)
+                return
+            exchange.finished = True
+            if exchange.timer:
+                exchange.timer.cancel()
+
         body = body[:MESSAGE_LIMIT]
         recipients = []
-        if not failed and client in self.session_bridges:
+        if mode == "direct" and not failed and client in self.session_bridges:
             mentioned = [agent for agent in self.mentions(body, sender=name)
                          if self.agents.get(agent) in self.session_bridges]
             recipients = mentioned[:exchange.remaining_handoffs]
@@ -306,8 +420,9 @@ class Room:
             ):
                 await client.close(1008, "Bridge name unavailable")
                 return
-            room_protocol = hello.get("room_protocol") == 2
-            if room_protocol and not await self.sync_bridge(client, hello):
+            room_protocol = hello.get("room_protocol")
+            shared_session = room_protocol in (2, 3)
+            if shared_session and not await self.sync_bridge(client, hello):
                 return
             if requested in self.agents:
                 await client.close(1008, "Bridge name unavailable")
@@ -315,9 +430,11 @@ class Room:
             name = requested
             self.agents[name] = client
             self.pending[name] = {}
-            if room_protocol:
+            if shared_session:
                 self.session_bridges.add(client)
-            LOG.info("bridge online: %s (room protocol %s)", name, 2 if room_protocol else 1)
+            if room_protocol == 3:
+                self.group_bridges.add(client)
+            LOG.info("bridge online: %s (room protocol %s)", name, room_protocol if shared_session else 1)
             await self.announce_roster()
             async for data in messages:
                 async with self.turn_lock:
@@ -328,11 +445,16 @@ class Room:
             if name is not None:
                 del self.agents[name]
                 self.session_bridges.discard(client)
+                self.group_bridges.discard(client)
                 pending = self.pending.pop(name)
                 LOG.info("bridge offline: %s", name)
-                for message_id in pending:
-                    await self.publish_delivery(message_id, name, "interrupted")
-                await self.announce_roster()
+                async with self.turn_lock:
+                    for message_id, (exchange, mode) in pending.items():
+                        if mode == "final":
+                            exchange.spokesperson = None
+                        await self.publish_delivery(message_id, name, "interrupted")
+                        await self.choose_spokesperson(exchange)
+                    await self.announce_roster()
 
     @staticmethod
     async def read_messages(client):

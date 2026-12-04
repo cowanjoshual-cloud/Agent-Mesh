@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from bridge_181f97bf import RoomState, make_prompt
+from bridge_181f97bf import RoomState, make_prompt, room_answer
 
 
 class RoomStateTest(unittest.TestCase):
@@ -45,3 +45,11 @@ class RoomStateTest(unittest.TestCase):
                 self.assertEqual(reopened.session(), (None, 0))
             finally:
                 reopened.db.close()
+
+    def test_group_output_hides_passes_and_nomination_metadata(self):
+        turn = {"id": "question", "mode": "consult"}
+        self.assertEqual(room_answer(turn, "[[PASS]]", "session", 4, ["Beta"])["type"], "pass")
+        result = room_answer(turn, "[[LEAD: beta]]\nA useful note.", "session", 4, ["Beta"])
+        self.assertEqual(result["nominee"], "Beta")
+        self.assertEqual(result["body"], "A useful note.")
+        self.assertEqual(result["seen_through"], 4)

@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sqlite3
 import subprocess
 import tempfile
@@ -19,6 +20,7 @@ from websockets.exceptions import WebSocketException
 LOG = logging.getLogger("hermes-mesh-bridge")
 CONTEXT_BUDGET = 10_000
 ROOM_TOOLSET = "todo"
+PASS = "[[PASS]]"
 
 
 class RoomState:
@@ -106,11 +108,34 @@ def make_prompt(name, request, participants, transcript, omitted):
     peers = ", ".join(participant for participant in participants if participant != name) or "none"
     lines = [
         f"You are {name}, in a shared Hermes Mesh group chat with the operator and these peers: {peers}.",
-        "Everyone in this room can read the transcript below, including operator messages and other Hermes replies.",
-        "Respond to the current message as yourself. To invite a peer to answer or continue the discussion, start",
-        "a line with their exact @Name followed by a colon and what you want to ask. Only address a peer when it",
-        "helps the discussion. Reply with the message you want everyone in the room to see.",
+        "Everyone in the room can read shared operator messages and Hermes discussion notes.",
     ]
+    mode = request.get("mode", "direct")
+    if mode in {"consult", "review"}:
+        lines.extend((
+            "This is a team discussion before one teammate sends the answer to the operator.",
+            "Read the room and decide whether you have useful work, information, or a question to contribute.",
+            "A person can address you by your name in ordinary prose. Treat that as an invitation to contribute.",
+            "If another agent is addressed and you have no useful addition, answer exactly [[PASS]].",
+            "Also answer exactly [[PASS]] if you would only repeat what is already in the discussion.",
+            "Otherwise, start with [[LEAD: AgentName]], choosing the teammate best placed to answer the operator.",
+            "You can nominate yourself. Then put a short substantive working note or peer question on the next line.",
+            "Address peers by ordinary name if useful. Speak to the teammates in the note, and leave the operator reply to the spokesperson.",
+        ))
+        if mode == "review" and isinstance(request.get("question"), str):
+            lines.extend(("", "Original operator question:", request["question"]))
+    elif mode == "final":
+        lines.extend((
+            "Your teammates selected you as the spokesperson for this operator message.",
+            "Give one direct, useful answer to the operator using the shared discussion and your expertise.",
+            "Use the notes you have actually seen. Some teammates might still be working.",
+            "Do not include nomination or pass markers, and do not start another handoff.",
+        ))
+    else:
+        lines.extend((
+            "Respond to the current message as yourself. To invite a peer to answer or continue the discussion, start",
+            "a line with their exact @Name followed by a colon and what you want to ask.",
+        ))
     if transcript:
         label = "New shared room messages since your last turn"
         if omitted:
@@ -162,6 +187,24 @@ async def hermes_reply(executable, prompt, session_id):
         return answer, next_session
 
 
+def room_answer(request, answer, session_id, cursor, participants):
+    result = {"type": "reply", "reply_to": request["id"], "body": answer[:8000],
+              "failed": session_id is None, "seen_through": cursor}
+    if session_id is None or request.get("mode") not in {"consult", "review"}:
+        return result
+    text = answer.strip().strip("`").strip()
+    if text.upper() == PASS:
+        return {"type": "pass", "reply_to": request["id"], "seen_through": cursor}
+    first, _, body = text.partition("\n")
+    match = re.fullmatch(r"\[\[LEAD:\s*([A-Za-z0-9_-]+)\s*\]\]", first, re.IGNORECASE)
+    if match and body.strip():
+        result["body"] = body.strip()[:8000]
+        result["nominee"] = next((name for name in participants if name.casefold() == match[1].casefold()), None)
+    elif match:
+        return {"type": "pass", "reply_to": request["id"], "seen_through": cursor}
+    return result
+
+
 async def answer_requests(socket, inbox, state, participants, executable):
     while True:
         request = await inbox.get()
@@ -173,10 +216,10 @@ async def answer_requests(socket, inbox, state, participants, executable):
         reply, next_session = await hermes_reply(executable, prompt, session_id)
         if next_session:
             state.remember(next_session, cursor)
-        await socket.send(json.dumps({
-            "type": "reply", "reply_to": request["id"], "body": reply[:8000], "failed": next_session is None,
-        }, ensure_ascii=False))
-        LOG.info("room message %s %s", request["id"], "answered" if next_session else "failed")
+        result = room_answer(request, reply, next_session, cursor, participants)
+        await socket.send(json.dumps(result, ensure_ascii=False))
+        LOG.info("room message %s %s (%s)", request["id"],
+                 "failed" if not next_session else result["type"], request.get("mode", "direct"))
 
 
 async def receive(socket, inbox, state, participants):
@@ -219,7 +262,7 @@ async def relay(state, url, token, executable):
         try:
             async with connect(url, additional_headers=headers, open_timeout=10) as socket:
                 await socket.send(json.dumps({
-                    "type": "presence", "name": state.name, "room_protocol": 2,
+                    "type": "presence", "name": state.name, "room_protocol": 3,
                     "room_id": state.room_id, "cursor": state.cursor(),
                 }))
                 LOG.info("%s connected to the room", state.name)
