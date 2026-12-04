@@ -13,7 +13,7 @@ Messages are JSON on the wire:
 The server broadcasts every message to all connected clients and keeps a short
 ring buffer of history so a reconnecting client catches up.
 
-Run:  python3 server.py [--port 8123] [--host 0.0.0.0]
+Run:  python3 server_b59ebc72.py [--port 8123] [--host <tailscale-ip>]
 """
 
 import argparse
@@ -36,6 +36,7 @@ class Room:
     def __init__(self, capacity=200):
         self.capacity = capacity
         self._clients = set()
+        self._presences = {}
         self._lock = threading.Lock()
         self._history = []
 
@@ -47,7 +48,36 @@ class Room:
     def remove(self, ws):
         with self._lock:
             self._clients.discard(ws)
+            presence = self._presences.pop(ws, None)
         LOG.debug("client disconnected (%d)", len(self._clients))
+        return presence
+
+    def update_presence(self, ws, message):
+        name = str(message.get("name") or "").strip()
+        if not name:
+            return []
+        presence = {
+            "type": "presence",
+            "name": name,
+            "host": str(message.get("host") or "local"),
+            "online": True,
+        }
+        with self._lock:
+            previous = self._presences.get(ws)
+            self._presences[ws] = presence
+        events = []
+        if previous and previous["name"] != name:
+            events.append({**previous, "online": False})
+        events.append(presence)
+        return events
+
+    def presence_snapshot(self):
+        with self._lock:
+            return list(self._presences.values())
+
+    async def send_presence_snapshot(self, ws):
+        for presence in self.presence_snapshot():
+            await ws.send(json.dumps(presence))
 
     async def broadcast(self, msg):
         """Send one JSON message to every connected client. Never raises on a dead socket."""
@@ -75,6 +105,17 @@ class Room:
             if len(self._history) > self.capacity:
                 del self._history[: len(self._history) - self.capacity]
 
+    def restore_history(self, messages):
+        restored = 0
+        for message in messages:
+            if not isinstance(message, dict):
+                continue
+            if message.get("type") in {"presence", "status"}:
+                continue
+            self.remember(message)
+            restored += 1
+        return restored
+
 
 def now_iso():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -87,11 +128,18 @@ async def ws_handler(websocket):
     room.add(websocket)
     LOG.info("ws connected: %r clients=%d", websocket.remote_address, len(room._clients))
     try:
+        await room.send_presence_snapshot(websocket)
         async for raw in websocket:
             try:
                 m = json.loads(raw)
             except (ValueError, TypeError):
                 LOG.info("ignored non-json: %r", raw[:60])
+                continue
+            if not isinstance(m, dict):
+                continue
+            if m.get("type") == "presence":
+                for presence in room.update_presence(websocket, m):
+                    await room.broadcast(presence)
                 continue
             room.remember(m)
             LOG.info("received from %r target=%r", m.get("sender"), m.get("target"))
@@ -101,8 +149,10 @@ async def ws_handler(websocket):
         import traceback
         traceback.print_exc()
     finally:
-        room.remove(websocket)
+        presence = room.remove(websocket)
         LOG.info("ws closed: %r clients=%d", websocket.remote_address, len(room._clients))
+        if presence:
+            await room.broadcast({**presence, "online": False})
 
 
 def make_ws_server(host, port):
@@ -135,7 +185,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        with open(os.path.join(os.path.dirname(__file__), "ui.html"), "rb") as fh:
+        ui_path = os.path.join(os.path.dirname(__file__), "ui.html")
+        if not os.path.isfile(ui_path):
+            ui_path = os.path.join(os.path.dirname(__file__), "ui_11551038.html")
+        with open(ui_path, "rb") as fh:
             self.wfile.write(fh.read())
 
     def serve_history(self):
@@ -156,6 +209,8 @@ def main():
     parser.add_argument("--ws-port", type=int, default=None,
                         help="WebSocket port (default: --port + 1)")
     parser.add_argument("--host", default=os.environ.get("HERMES_CHAT_HOST", "0.0.0.0"))
+    parser.add_argument("--history-file", default=None,
+                        help="Restore chat messages from a previous room server")
     args = parser.parse_args()
     if args.ws_port is None:
         args.ws_port = args.port + 1
@@ -164,6 +219,12 @@ def main():
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    if args.history_file:
+        with open(args.history_file, encoding="utf-8-sig") as history_file:
+            history = json.load(history_file)
+        restored = room.restore_history(history.get("messages", []))
+        LOG.info("restored %d room messages", restored)
+
     LOG.info("chat room: HTTP http://%s:%d, WebSocket ws://%s:%d", args.host, args.port, args.host, args.ws_port)
 
     # HTTP server on --port, running in a background thread.

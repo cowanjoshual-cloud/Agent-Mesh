@@ -9,10 +9,11 @@ back into the room. It is a pass-through relay, not an autonomous bot.
 
 Run:  python3 bridge.py <hermes-name>
 Env:
-  HERMES_CHAT_URL   ws://host:port (defaults to localhost:8123 if server is co-located)
+  HERMES_CHAT_URL   ws://host:port/ws (defaults to localhost:8124/ws if co-located)
+  HERMES_CHAT_HTTP_URL  HTTP base URL (defaults to localhost:8123 if co-located)
   HERMES_CHAT_HOST  fallback host (default 127.0.0.1)
   HERMES_CHAT_PORT  fallback port (default 8123)
-  HERMES_MODEL      hermes model to ask (default upstage/solar-mini4:free)
+  HERMES_CHAT_MODEL  optional model override (otherwise use this Hermes's configured model)
   HERMES_BIN        hermes binary on PATH (default "hermes")
 """
 
@@ -22,34 +23,83 @@ import os
 import subprocess
 import sys
 import time
+from urllib.parse import urlsplit, urlunsplit
+from urllib.request import Request, urlopen
 import websockets
 
-NAME = sys.argv[1] if len(sys.argv) > 1 else "hermes-1"
-
 HERMES_BIN = os.environ.get("HERMES_CHAT_BIN", "hermes")
-MODEL = os.environ.get("HERMES_CHAT_MODEL", "upstage/solar-mini4:free")
+MODEL = os.environ.get("HERMES_CHAT_MODEL", "").strip()
 CHAT_URL = os.environ.get("HERMES_CHAT_URL")
 CHAT_HOST = os.environ.get("HERMES_CHAT_HOST", "127.0.0.1")
 CHAT_PORT = int(os.environ.get("HERMES_CHAT_PORT", "8123"))
+CHAT_HTTP_URL = os.environ.get("HERMES_CHAT_HTTP_URL", "").strip()
 CHAT_TOKEN = os.environ.get("HERMES_CHAT_TOKEN", "").strip()
 NAME = sys.argv[1] if len(sys.argv) > 1 else "hermes-1"
 
 if not CHAT_URL:
-    CHAT_URL = f"ws://{CHAT_HOST}:{CHAT_PORT}/ws"
+    CHAT_URL = f"ws://{CHAT_HOST}:{CHAT_PORT + 1}/ws"
 
 
-def hermes_reply(question):
+def load_room_history():
+    """Fetch recent messages from the room's HTTP endpoint."""
+    if CHAT_HTTP_URL:
+        base_url = CHAT_HTTP_URL.rstrip("/")
+    elif os.environ.get("HERMES_CHAT_URL"):
+        parsed = urlsplit(CHAT_URL)
+        hostname = parsed.hostname or CHAT_HOST
+        port = (parsed.port or CHAT_PORT + 1) - 1
+        if ":" in hostname and not hostname.startswith("["):
+            hostname = f"[{hostname}]"
+        base_url = urlunsplit(
+            ("https" if parsed.scheme == "wss" else "http", f"{hostname}:{port}", "", "", "")
+        )
+    else:
+        base_url = f"http://{CHAT_HOST}:{CHAT_PORT}"
+
+    url = base_url if base_url.endswith("/api/messages") else f"{base_url}/api/messages"
+    headers = {"Authorization": f"Bearer {CHAT_TOKEN}"} if CHAT_TOKEN else {}
+    with urlopen(Request(url, headers=headers), timeout=5) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+    messages = payload.get("messages", [])
+    return messages if isinstance(messages, list) else []
+
+
+def format_room_context(messages):
+    """Render recent room messages for the Hermes instance to read."""
+    lines = []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        if (message.get("type") or "").lower() in {"presence", "status"}:
+            continue
+        body = str(message.get("body") or "").strip()
+        if body:
+            sender = str(message.get("sender") or message.get("name") or "unknown").strip()
+            lines.append(f"{sender}: {body[:1000]}")
+    return "\n".join(lines[-12:])[-6000:]
+
+
+def hermes_command(prompt, model=None):
+    command = [HERMES_BIN, "-z", prompt]
+    model = MODEL if model is None else model.strip()
+    if model:
+        command.extend(["-m", model])
+    return command
+
+
+def hermes_reply(question, room_context=""):
     """Ask a fresh real hermes for an answer; returns its reply text."""
     system = (
         "You are replying in a shared local chat room with your operator and other "
-        "hermes instances. Answer concisely. If asked a direct question, answer it. "
-        "Do not repeat the room history; continue the conversation naturally."
+        "hermes instances. Read the recent room context and respond to the current "
+        "message. Answer concisely and do not repeat the room history."
     )
-    prompt = f"{system}\n\nQuestion: {question}\n\nAnswer:"
+    prompt = f"{system}\n\nRecent room context:\n{room_context or '(no earlier messages)'}\n\nMessage: {question}\n\nAnswer:"
+    command = hermes_command(prompt)
     for attempt in range(4):
         try:
             proc = subprocess.run(
-                [HERMES_BIN, "-z", prompt, "-m", MODEL],
+                command,
                 capture_output=True, text=True, timeout=180,
                 env={**os.environ, "HERMES_CWD": "."},
             )
@@ -74,6 +124,20 @@ class Bridge:
         # room history for context, capped
         self.history = []
 
+    def should_respond(self, message):
+        sender = str(message.get("sender") or "").strip().casefold()
+        if sender == self.name.casefold():
+            return False
+        if (message.get("type") or "").casefold() in {"presence", "status", "reply"}:
+            return False
+
+        target = str(message.get("target") or "@room").strip()
+        if target.casefold() in {"@all", "@room"}:
+            return True
+
+        targets = {part.strip().lstrip("@").casefold() for part in target.split(",")}
+        return self.name.casefold() in targets
+
     def presence(self):
         return {"type": "presence", "name": self.name, "host": os.uname().nodename if hasattr(os, "uname") else "local"}
 
@@ -96,6 +160,10 @@ class Bridge:
     async def _listen(self, uri):
         headers = {"Authorization": f"Bearer {CHAT_TOKEN}"} if CHAT_TOKEN else None
         async with websockets.connect(uri, additional_headers=headers, ping_interval=20, ping_timeout=30) as ws:
+            try:
+                self.history = (await asyncio.to_thread(load_room_history))[-300:]
+            except Exception as exc:  # noqa: BLE001
+                print(f"[bridge:{self.name}] room history unavailable: {exc}", flush=True)
             await ws.send(json.dumps(self.presence()))
             print(f"[bridge:{self.name}] joined room", flush=True)
             try:
@@ -104,12 +172,16 @@ class Bridge:
                         m = json.loads(raw)
                     except (ValueError, TypeError):
                         continue
+                    if not isinstance(m, dict) or m.get("type") in {"presence", "status"}:
+                        continue
+                    if (m.get("sender") or "").casefold() == self.name.casefold():
+                        continue
                     self.history.append(m)
                     if len(self.history) > 300:
                         del self.history[: len(self.history) - 300]
-                    target = m.get("target", "@room")
-                    if target == self.name:
-                        reply = await asyncio.to_thread(hermes_reply, m.get("body", ""))
+                    if self.should_respond(m):
+                        room_context = format_room_context(self.history[:-1])
+                        reply = await asyncio.to_thread(hermes_reply, m.get("body", ""), room_context)
                         await ws.send(json.dumps({
                             "type": "reply",
                             "sender": self.name,
