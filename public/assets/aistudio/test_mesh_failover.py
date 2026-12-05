@@ -1,0 +1,125 @@
+import asyncio
+import importlib.util
+import json
+from pathlib import Path
+import tempfile
+import threading
+import time
+import unittest
+from http.server import ThreadingHTTPServer
+from urllib.error import HTTPError
+
+from websockets.asyncio.client import connect
+from websockets.asyncio.server import serve
+
+from mesh_peer import Journal, request_peer
+
+spec = importlib.util.spec_from_file_location(
+    "hermes_mesh_server", Path(__file__).with_name("server_b59ebc72.py")
+)
+server = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(server)
+
+
+async def receive(ws, predicate):
+    async with asyncio.timeout(3):
+        while True:
+            message = json.loads(await ws.recv())
+            if predicate(message):
+                return message
+
+
+async def join(uri, name):
+    ws = await connect(uri)
+    await ws.send(json.dumps({"type": "presence", "name": name}))
+    await receive(ws, lambda m: m.get("type") == "presence" and m.get("name") == name)
+    return ws
+
+
+class MeshIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_four_hosts_failover_catchup_and_direct_isolation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            names = ("p920", "home", "greenhouse", "fourth")
+            rooms = {name: server.Room(name, {}, Journal(Path(directory) / f"{name}.db"))
+                     for name in names}
+            sockets = {}
+            http = {}
+            for name, room in rooms.items():
+                ws_server = await serve(room.handle, "127.0.0.1", 0)
+                sockets[name] = ws_server
+                self.addAsyncCleanup(ws_server.wait_closed)
+                self.addCleanup(ws_server.close)
+                web = ThreadingHTTPServer(("127.0.0.1", 0),
+                    server.handler_for(room, asyncio.get_running_loop(), ws_server.sockets[0].getsockname()[1]))
+                thread = threading.Thread(target=web.serve_forever, daemon=True)
+                thread.start()
+                http[name] = web
+                self.addCleanup(web.server_close)
+                self.addCleanup(web.shutdown)
+
+            def uri(name):
+                return f"ws://127.0.0.1:{sockets[name].sockets[0].getsockname()[1]}/ws"
+
+            for name, room in rooms.items():
+                for peer in rooms.keys() - {name}:
+                    room.peers[peer] = {"token": "-".join(sorted((name, peer))).ljust(40, "x"),
+                                        "http": f"http://127.0.0.1:{http[peer].server_port}", "ws": uri(peer)}
+
+            operator = await join(uri("p920"), "operator")
+            greenhouse = await join(uri("greenhouse"), "hermes-greenhouse")
+            fourth = await join(uri("fourth"), "observer")
+            for ws in (operator, greenhouse, fourth):
+                self.addAsyncCleanup(ws.close)
+
+            await operator.send(json.dumps({"target": "@all", "body": "before outage"}))
+            public = await receive(operator, lambda m: m.get("body") == "before outage")
+            for name in rooms.keys() - {"p920"}:
+                room = rooms[name]
+                await room.sync_peer("p920", room.peers["p920"])
+                await room.sync_peer("p920", room.peers["p920"])
+                self.assertEqual([public], room.journal.snapshot())
+
+            home_uri = uri("home")
+            sockets["p920"].close()
+            await sockets["p920"].wait_closed()
+            await operator.wait_closed()
+            operator = await connect(home_uri)
+            self.addAsyncCleanup(operator.close)
+            history = await receive(operator, lambda m: m.get("type") == "history")
+            self.assertEqual(history["messages"], [public])
+            await operator.send(json.dumps({"type": "presence", "name": "operator"}))
+            await receive(operator, lambda m: m.get("name") == "operator")
+            await operator.send(json.dumps({"target": "@all", "body": "after outage"}))
+            await receive(operator, lambda m: m.get("body") == "after outage")
+            for name in ("greenhouse", "fourth"):
+                await rooms[name].sync_peer("home", rooms[name].peers["home"])
+                self.assertEqual({"before outage", "after outage"},
+                                 {m["body"] for m in rooms[name].journal.snapshot()})
+
+            await rooms["home"].sync_peer("greenhouse", rooms["home"].peers["greenhouse"])
+            await operator.send(json.dumps({"target": "hermes-greenhouse", "body": "pair only",
+                                            "to_node": "greenhouse", "direct": True}))
+            direct = await receive(greenhouse, lambda m: m.get("body") == "pair only")
+            self.assertTrue(direct["direct"])
+            self.assertEqual("home", direct["from_node"])
+            await receive(operator, lambda m: m.get("body") == "pair only")
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(receive(fourth, lambda m: m.get("body") == "pair only"), 0.3)
+            for room in rooms.values():
+                self.assertNotIn("pair only", {m["body"] for m in room.journal.snapshot()})
+            await greenhouse.close()
+            await operator.send(json.dumps({"target": "hermes-greenhouse", "body": "still private",
+                                            "to_node": "greenhouse", "direct": True}))
+            await receive(operator, lambda m: m.get("type") == "delivery_error")
+            with self.assertRaises(HTTPError) as denied:
+                await asyncio.to_thread(request_peer,
+                    {**rooms["fourth"].peers["greenhouse"], "token": "invalid"}, "/mesh/room")
+            self.assertEqual(401, denied.exception.code)
+
+            # Close SQLite files before Windows removes the test directory.
+            for room in rooms.values():
+                room.journal.db.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

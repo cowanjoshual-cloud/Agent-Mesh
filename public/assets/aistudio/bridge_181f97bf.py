@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Hermes bridge — one per computer.
+Hermes bridge - one per computer.
 
 Joins the room as a named participant ("hermes-<name>") and stays silent until the
 room addresses a message to that hermes. When it is spoken to, it asks that real
@@ -33,6 +33,7 @@ CHAT_URL = os.environ.get("HERMES_CHAT_URL")
 CHAT_HOST = os.environ.get("HERMES_CHAT_HOST", "127.0.0.1")
 CHAT_PORT = int(os.environ.get("HERMES_CHAT_PORT", "8123"))
 CHAT_HTTP_URL = os.environ.get("HERMES_CHAT_HTTP_URL", "").strip()
+CHAT_FALLBACKS = tuple(url.strip() for url in os.environ.get("HERMES_CHAT_FALLBACKS", "").split(",") if url.strip())
 CHAT_TOKEN = os.environ.get("HERMES_CHAT_TOKEN", "").strip()
 NAME = sys.argv[1] if len(sys.argv) > 1 else "hermes-1"
 
@@ -131,7 +132,7 @@ class Bridge:
         if (message.get("type") or "").casefold() in {"presence", "status", "reply"}:
             return False
 
-        target = str(message.get("target") or "@room").strip()
+        target = str(message.get("addressed_to") or message.get("target") or "@room").strip()
         if target.casefold() in {"@all", "@room"}:
             return True
 
@@ -142,11 +143,12 @@ class Bridge:
         return {"type": "presence", "name": self.name, "host": os.uname().nodename if hasattr(os, "uname") else "local"}
 
     def run(self):
-        uri = CHAT_URL
+        hosts = (CHAT_URL, *CHAT_FALLBACKS)
+        attempt = 0
         backoff = 3
         while True:
             try:
-                asyncio.run(self._listen(uri))
+                asyncio.run(self._listen(hosts[attempt % len(hosts)]))
                 backoff = 3
             except KeyboardInterrupt:
                 break
@@ -156,12 +158,13 @@ class Bridge:
                 print(f"[bridge:{self.name}] connection error: {exc!r}; reconnecting in {backoff}s", flush=True)
                 time.sleep(backoff)
                 backoff = min(backoff * 2, 30)
+            attempt += 1
 
     async def _listen(self, uri):
         headers = {"Authorization": f"Bearer {CHAT_TOKEN}"} if CHAT_TOKEN else None
-        async with websockets.connect(uri, additional_headers=headers, ping_interval=20, ping_timeout=30) as ws:
+        async with websockets.connect(uri, additional_headers=headers, open_timeout=4, ping_interval=8, ping_timeout=8) as ws:
             try:
-                self.history = (await asyncio.to_thread(load_room_history))[-300:]
+                self.history = (await asyncio.to_thread(load_room_history))[-300:] if uri == CHAT_URL else []
             except Exception as exc:  # noqa: BLE001
                 print(f"[bridge:{self.name}] room history unavailable: {exc}", flush=True)
             await ws.send(json.dumps(self.presence()))
@@ -174,18 +177,29 @@ class Bridge:
                         continue
                     if not isinstance(m, dict) or m.get("type") in {"presence", "status"}:
                         continue
+                    if m.get("type") == "history":
+                        known = {entry.get("id") for entry in self.history}
+                        self.history.extend(entry for entry in m.get("messages", []) if entry.get("id") not in known)
+                        self.history = self.history[-300:]
+                        continue
+                    if m.get("type") == "delivery_error":
+                        print(f"[bridge:{self.name}] {m.get('body')}", flush=True)
+                        continue
                     if (m.get("sender") or "").casefold() == self.name.casefold():
                         continue
-                    self.history.append(m)
+                    direct = bool(m.get("direct"))
+                    if not direct:
+                        self.history.append(m)
                     if len(self.history) > 300:
                         del self.history[: len(self.history) - 300]
                     if self.should_respond(m):
-                        room_context = format_room_context(self.history[:-1])
+                        room_context = "" if direct else format_room_context(self.history[:-1])
                         reply = await asyncio.to_thread(hermes_reply, m.get("body", ""), room_context)
                         await ws.send(json.dumps({
                             "type": "reply",
                             "sender": self.name,
-                            "target": "@all",
+                            "target": m["sender"] if direct else "@all",
+                            **({"direct": True, "to_node": m["from_node"]} if direct else {}),
                             "body": reply,
                             "ts": int(time.time()),
                         }))

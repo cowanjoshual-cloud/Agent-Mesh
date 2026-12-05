@@ -82,45 +82,6 @@ class BridgeTests(unittest.TestCase):
         )
 
 
-class RoomPresenceTests(unittest.TestCase):
-    def test_presence_is_snapshotted_and_removed_when_connection_closes(self):
-        room = server.Room()
-        client = object()
-        room.add(client)
-
-        events = room.update_presence(client, {
-            "name": "hermes-home",
-            "host": "laptop",
-        })
-        self.assertEqual([True], [event["online"] for event in events])
-        self.assertEqual(["hermes-home"], [p["name"] for p in room.presence_snapshot()])
-
-        disconnected = room.remove(client)
-        self.assertEqual("hermes-home", disconnected["name"])
-        self.assertEqual([], room.presence_snapshot())
-
-    def test_renaming_a_connection_announces_old_name_offline(self):
-        room = server.Room()
-        client = object()
-        room.add(client)
-        room.update_presence(client, {"name": "old-name"})
-
-        events = room.update_presence(client, {"name": "new-name"})
-        self.assertEqual(
-            [("old-name", False), ("new-name", True)],
-            [(event["name"], event["online"]) for event in events],
-        )
-
-    def test_restored_history_excludes_presence_and_keeps_chat_order(self):
-        room = server.Room()
-        restored = room.restore_history([
-            {"type": "presence", "name": "hermes-home"},
-            {"type": "chat", "sender": "operator", "body": "first"},
-            {"type": "reply", "sender": "hermes-home", "body": "second"},
-        ])
-        self.assertEqual(2, restored)
-        self.assertEqual(["first", "second"], [m["body"] for m in room.snapshot()])
-
 
 if __name__ == "__main__":
     unittest.main()
