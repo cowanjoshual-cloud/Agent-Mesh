@@ -1,6 +1,8 @@
 """Peer configuration and durable public-room history for Hermes Mesh."""
 
+from hashlib import sha256
 import hmac
+import re
 import json
 import sqlite3
 import time
@@ -31,7 +33,25 @@ def mesh_config(path):
             parts = urlsplit(peer[field])
             if parts.scheme not in schemes or not parts.hostname or parts.username or parts.password:
                 raise ValueError(f"Invalid peer {field} URL")
-    return node, peers
+    participants = config.get("participants", {})
+    if not isinstance(participants, dict):
+        raise ValueError("Configure participant names and SHA-256 credential digests")
+    identities = {}
+    for name, digest in participants.items():
+        key = name.casefold()
+        if not name or name != name.strip() or len(name) > 80 or key in identities:
+            raise ValueError("Participant names must be unique")
+        if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
+            raise ValueError("Use a lowercase SHA-256 digest for every participant")
+        if digest in identities.values():
+            raise ValueError("Use a distinct credential for every participant")
+        identities[key] = digest
+    return node, peers, identities
+
+
+def matches_identity(digest, credential):
+    return (isinstance(credential, str) and 32 <= len(credential) <= 256
+            and hmac.compare_digest(digest, sha256(credential.encode()).hexdigest()))
 
 
 def request_peer(peer, path, payload=None):

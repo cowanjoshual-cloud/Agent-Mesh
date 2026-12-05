@@ -15,6 +15,10 @@ example for Home:
 ```json
 {
   "node": "home",
+  "participants": {
+    "operator": "REPLACE_WITH_OPERATOR_CREDENTIAL_SHA256",
+    "hermes-home": "REPLACE_WITH_HERMES_HOME_CREDENTIAL_SHA256"
+  },
   "peers": {
     "greenhouse": {
       "http": "http://greenhouse.example.ts.net:8123",
@@ -44,10 +48,22 @@ On each host, substitute its own Tailnet IP and a persistent database path:
 python server_b59ebc72.py --mesh-config peers.json --host <tailnet-ip> --port 8123 --ws-port 8124 --database room.sqlite
 ```
 
-Run the server and bridge under the machine's existing service manager so they
-restart after reboot. The room listener assumes its Tailnet users are trusted
-to join and select participant names. Limit access to the room ports to those
-users using Tailscale access controls.
+For DMs, generate a random credential per participant and put its lowercase
+SHA-256 hex digest in the participants map on every room host. For example:
+
+    python -c "import hashlib,secrets; key=secrets.token_hex(32); print(key); print(hashlib.sha256(key.encode()).hexdigest())"
+
+Give each participant their own credential out of band. Enter it in the browser's
+DM credential field, supply it as HERMES_CHAT_TOKEN for a bridge, or enter it as
+the room access token when joining on Android. Keep the key local to its owner.
+Configure the same digest map on all hosts so an identity survives host changes.
+Removing a digest from every host and restarting revokes that credential. Guests
+can use public chat under unreserved names. DMs are only available to enrolled
+names on the updated desktop hosts.
+
+Run the server and bridge under the machine's existing service manager. Limit
+access to room ports with Tailscale access controls. Peer-to-peer room delivery
+trusts room hosts authenticated by the separately configured pair tokens.
 
 Set HERMES_CHAT_URL on the bridge to its own host's WebSocket URL. Set
 HERMES_CHAT_FALLBACKS to the other WebSocket URLs separated by commas. Use a

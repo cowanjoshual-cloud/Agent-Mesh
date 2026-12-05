@@ -17,7 +17,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
-from mesh_peer import Journal, authorized_peer, mesh_config, public_event, request_peer
+from mesh_peer import Journal, authorized_peer, matches_identity, mesh_config, public_event, request_peer
 
 LOG = logging.getLogger("hermes-room")
 UI = Path(__file__).with_name("ui.html")
@@ -30,6 +30,7 @@ class Room:
     node: str
     peers: dict
     journal: Journal
+    identities: dict = field(default_factory=dict)
     clients: dict = field(default_factory=dict)
     remote_presence: dict = field(default_factory=dict)
     direct_receipts: dict = field(default_factory=dict)
@@ -104,14 +105,16 @@ class Room:
             return False
         if not public_event({**message, "target": "@all", "direct": False, "contextMode": None}):
             return False
-        receipt = (source, message["id"])
+        if message["sender"].casefold() not in self.identities or target.casefold() not in self.identities:
+            return False
+        receipt = (message["sender"].casefold(), message["id"])
         now = time.monotonic()
         self.direct_receipts = {key: record for key, record in self.direct_receipts.items()
                                 if now - record[0] < 600}
         if receipt in self.direct_receipts:
             return await asyncio.shield(self.direct_receipts[receipt][1])
         recipients = [ws for ws, p in self.clients.items()
-                      if p and p["name"].casefold() == target.casefold()]
+                      if p and p["dm"] and p["name"].casefold() == target.casefold()]
         if not recipients:
             return False
         event = {**message, "direct": True, "from_node": source, "to_node": self.node}
@@ -125,6 +128,8 @@ class Room:
     async def route(self, ws, message):
         sender = self.clients[ws]
         if not sender:
+            await self.send(ws, {"type": "delivery_error", "client_id": message.get("id"),
+                                 "body": "Join the room with a valid name before sending."})
             return
         target = message.get("target")
         if not isinstance(target, str):
@@ -140,30 +145,36 @@ class Room:
                                  "body": "Message rejected. Use 1 to 8,192 characters."})
             return
         if client_id:
-            event["id"] = str(uuid5(NAMESPACE_URL, json.dumps([sender["name"], client_id])))
+            event["id"] = str(uuid5(NAMESPACE_URL, json.dumps([sender["name"].casefold(), client_id])))
         for key in ("threadId", "contextMode", "participants", "resetContext"):
             if key in message:
                 event[key] = message[key]
         if message.get("direct") or message.get("contextMode") == "AGENT_DM":
             target = target.strip().removeprefix("@")
             event["target"] = target
-            node = message.get("to_node")
-            if node is None:
-                hosts = {entry["node"] for entry in self.presence()
-                         if entry["name"].casefold() == target.casefold()}
-                hosts.update(peer for peer, entries in self.remote_presence.items()
-                             if any(name.casefold() == target.casefold() for name in entries))
-                if len(hosts) == 1:
-                    node = hosts.pop()
+            requested = message.get("to_node")
+            hosts = {entry["node"] for entry in self.presence()
+                     if entry["dm"] and entry["name"].casefold() == target.casefold()}
+            hosts.update(peer for peer, entries in self.remote_presence.items()
+                         if any(entry.get("dm") and name.casefold() == target.casefold()
+                                for name, entry in entries.items()))
+            node = None
             delivered = False
-            if node == self.node:
-                delivered = await self.deliver_direct(self.node, event)
-            elif isinstance(node, str) and node in self.peers:
-                try:
-                    result = await asyncio.to_thread(request_peer, self.peers[node], "/mesh/direct", event)
-                    delivered = result.get("delivered") is True
-                except (OSError, ValueError, TypeError):
-                    pass
+            if sender["dm"] and target.casefold() in self.identities:
+                destinations = [requested] if isinstance(requested, str) and requested in hosts else []
+                if len(hosts) == 1 and not destinations:
+                    destinations.extend(hosts)
+                for node in destinations:
+                    if node == self.node:
+                        delivered = await self.deliver_direct(self.node, event)
+                    elif node in self.peers:
+                        try:
+                            result = await asyncio.to_thread(request_peer, self.peers[node], "/mesh/direct", event)
+                            delivered = result.get("delivered") is True
+                        except (OSError, ValueError, TypeError, AttributeError):
+                            pass
+                    if delivered:
+                        break
             if delivered:
                 await self.send(ws, {**event, "direct": True, "from_node": self.node, "to_node": node})
             else:
@@ -210,6 +221,12 @@ class Room:
                         if not isinstance(name, str) or not name.strip() or len(name) > 80:
                             continue
                         name = name.strip()
+                        digest = self.identities.get(name.casefold())
+                        header = ws.request.headers.get("Authorization", "")
+                        candidate = message.get("credential") or header.removeprefix("Bearer ")
+                        if (digest is not None and not matches_identity(digest, candidate)) or (digest is None and candidate):
+                            await self.send(ws, {"type": "delivery_error", "body": "This name requires a valid room credential."})
+                            continue
                         if any(p and p["name"].casefold() == name.casefold() for other, p in self.clients.items()
                                if other != ws):
                             await self.send(ws, {"type": "delivery_error", "body": "That name is already in use on this host."})
@@ -218,7 +235,7 @@ class Room:
                         if previous and previous["name"] != name:
                             await self.broadcast({**previous, "online": False})
                         presence = {"type": "presence", "name": name, "host": self.node,
-                                    "node": self.node, "online": True}
+                                    "node": self.node, "online": True, "dm": digest is not None}
                         self.clients[ws] = presence
                         await self.broadcast(presence)
                     else:
@@ -318,10 +335,10 @@ def handler_for(room, loop, ws_port):
 
 
 async def run(args):
-    node, peers = mesh_config(args.mesh_config) if args.mesh_config else ("local", {})
+    node, peers, identities = mesh_config(args.mesh_config) if args.mesh_config else ("local", {}, {})
     if peers and args.host in ("0.0.0.0", "::"):
         raise ValueError("Bind a federated room to the machine's Tailscale IP")
-    room = Room(node, peers, Journal(args.database))
+    room = Room(node, peers, Journal(args.database), identities=identities)
     if args.history_file:
         for message in json.loads(Path(args.history_file).read_text(encoding="utf-8-sig"))["messages"]:
             if isinstance(message, dict):

@@ -54,7 +54,8 @@
     <div class="brand"><b>HERMES</b> ï¿½ room</div>
     <div class="sub" id="host">connecting.</div>
     <select id="to" aria-label="Send to"><option value="@room">Room</option></select>
-    <input id="name" placeholder="Your name" value="you" maxlength="24">
+    <input id="name" placeholder="Your name" value="you" maxlength="80">
+    <input id="credential" type="password" placeholder="DM credential" aria-label="DM credential" autocomplete="off" maxlength="256">
     <div class="actions">
       <button class="ghost" id="clear">Clear</button>
       <button id="focus">Join chat</button>
@@ -78,6 +79,7 @@
   const host = document.getElementById('host');
   const pres = document.getElementById('pres');
   const clear = document.getElementById('clear');
+  const credentialInput = document.getElementById("credential");
   const nameInput = document.getElementById('name');
   let ws = null;
   let myName = nameInput.value || 'you';
@@ -153,7 +155,7 @@
     const selected = selectedRecipient;
     toSel.replaceChildren(new Option('Room', '@room'));
     for (const [id, person] of Object.entries(presences)){
-      if (person.name !== myName || person.node !== config.node){
+      if (person.dm && person.name.toLowerCase() !== myName.toLowerCase()){
         toSel.add(new Option(`DM ${person.name} ï¿½ ${person.node}`, id));
       }
     }
@@ -169,7 +171,7 @@
 
   function sendPresence(){
     if (ws && ws.readyState === WebSocket.OPEN){
-      ws.send(JSON.stringify({type:'presence', name:myName, host:'browser'}));
+      ws.send(JSON.stringify({type:'presence', name:myName, credential:credentialInput.value.trim()}));
     }
   }
 
@@ -275,6 +277,7 @@
   });
 
   send.disabled = true;
+  credentialInput.addEventListener('change', sendPresence);
   connect();
 })();
 </script>

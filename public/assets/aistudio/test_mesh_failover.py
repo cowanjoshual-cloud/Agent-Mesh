@@ -1,4 +1,5 @@
 import asyncio
+from hashlib import sha256
 import importlib.util
 import json
 from pathlib import Path
@@ -29,9 +30,9 @@ async def receive(ws, predicate):
                 return message
 
 
-async def join(uri, name):
+async def join(uri, name, credential=""):
     ws = await connect(uri)
-    await ws.send(json.dumps({"type": "presence", "name": name}))
+    await ws.send(json.dumps({"type": "presence", "name": name, "credential": credential}))
     await receive(ws, lambda m: m.get("type") == "presence" and m.get("name") == name)
     return ws
 
@@ -40,7 +41,11 @@ class MeshIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_four_hosts_failover_catchup_and_direct_isolation(self):
         with tempfile.TemporaryDirectory() as directory:
             names = ("p920", "home", "greenhouse", "fourth")
-            rooms = {name: server.Room(name, {}, Journal(Path(directory) / f"{name}.db"))
+            operator_token = "o" * 48
+            agent_token = "g" * 48
+            identities = {"operator": sha256(operator_token.encode()).hexdigest(),
+                          "hermes-greenhouse": sha256(agent_token.encode()).hexdigest()}
+            rooms = {name: server.Room(name, {}, Journal(Path(directory) / f"{name}.db"), identities)
                      for name in names}
             sockets = {}
             http = {}
@@ -65,8 +70,8 @@ class MeshIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     room.peers[peer] = {"token": "-".join(sorted((name, peer))).ljust(40, "x"),
                                         "http": f"http://127.0.0.1:{http[peer].server_port}", "ws": uri(peer)}
 
-            operator = await join(uri("p920"), "operator")
-            greenhouse = await join(uri("greenhouse"), "hermes-greenhouse")
+            operator = await join(uri("p920"), "operator", operator_token)
+            greenhouse = await join(uri("greenhouse"), "hermes-greenhouse", agent_token)
             fourth = await join(uri("fourth"), "observer")
             for ws in (operator, greenhouse, fourth):
                 self.addAsyncCleanup(ws.close)
@@ -87,7 +92,7 @@ class MeshIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.addAsyncCleanup(operator.close)
             history = await receive(operator, lambda m: m.get("type") == "history")
             self.assertEqual(history["messages"], [public])
-            await operator.send(json.dumps({"type": "presence", "name": "operator"}))
+            await operator.send(json.dumps({"type": "presence", "name": "operator", "credential": operator_token}))
             await receive(operator, lambda m: m.get("name") == "operator")
             await operator.send(json.dumps({"target": "@all", "body": "after outage"}))
             await receive(operator, lambda m: m.get("body") == "after outage")
@@ -95,6 +100,13 @@ class MeshIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await rooms[name].sync_peer("home", rooms[name].peers["home"])
                 self.assertEqual({"before outage", "after outage"},
                                  {m["body"] for m in rooms[name].journal.snapshot()})
+
+            async with connect(home_uri) as unauthenticated:
+                await unauthenticated.send(json.dumps({"type": "presence", "name": "operator"}))
+                await receive(unauthenticated, lambda m: m.get("type") == "delivery_error")
+                self.assertNotIn("credential", str(rooms["home"].snapshot()))
+            await fourth.send(json.dumps({"target": "operator", "body": "guest attempt", "direct": True}))
+            await receive(fourth, lambda m: m.get("type") == "delivery_error")
 
             await rooms["home"].sync_peer("greenhouse", rooms["home"].peers["greenhouse"])
             await operator.send(json.dumps({"target": "hermes-greenhouse", "body": "pair only",
