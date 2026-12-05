@@ -107,6 +107,17 @@ class MeshIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(receive(fourth, lambda m: m.get("body") == "pair only"), 0.3)
             for room in rooms.values():
                 self.assertNotIn("pair only", {m["body"] for m in room.journal.snapshot()})
+            for index in range(210):
+                rooms["home"].journal.add({
+                    "id": f"backlog-{index}", "type": "chat", "sender": "operator",
+                    "target": "@all", "ts": public["ts"] - 120, "body": f"backlog {index}",
+                })
+            await rooms["fourth"].sync_peer("home", rooms["fourth"].peers["home"])
+            self.assertEqual(212, len(rooms["fourth"].journal.snapshot(1000)))
+            await operator.send(json.dumps({"id": "send-ack", "target": "@all", "body": "accepted"}))
+            acknowledged = await receive(operator, lambda m: m.get("type") == "accepted")
+            self.assertEqual("send-ack", acknowledged["client_id"])
+
             await greenhouse.close()
             await operator.send(json.dumps({"target": "hermes-greenhouse", "body": "still private",
                                             "to_node": "greenhouse", "direct": True}))

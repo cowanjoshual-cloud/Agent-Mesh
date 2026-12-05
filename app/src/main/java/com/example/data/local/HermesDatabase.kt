@@ -12,7 +12,7 @@ import kotlinx.coroutines.launch
 
 @Database(
     entities = [AgentSlotEntity::class, ChatMessageEntity::class, ProcessedPacketEntity::class],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class HermesDatabase : RoomDatabase() {
@@ -38,6 +38,12 @@ abstract class HermesDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE chat_messages ADD COLUMN threadId TEXT")
+            }
+        }
+
         fun build(context: Context): HermesDatabase {
             lateinit var instance: HermesDatabase
             instance = Room.databaseBuilder(
@@ -45,7 +51,7 @@ abstract class HermesDatabase : RoomDatabase() {
                 HermesDatabase::class.java,
                 "hermes_mesh.db"
             )
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .addCallback(object : Callback() {
                     override fun onCreate(db: SupportSQLiteDatabase) {
                         super.onCreate(db)

@@ -12,6 +12,7 @@ import com.example.model.BootStepStatus
 import com.example.model.ConnectionMode
 import com.example.model.DiscoveredAgent
 import com.example.model.MessageType
+import com.example.model.PUBLIC_ROOM_THREAD_ID
 import com.example.model.PingSource
 import com.example.model.TailnetSettings
 import com.example.model.TailscaleLinkState
@@ -160,7 +161,9 @@ class HermesMeshRepository(
             }
         },
         onPacketReceived = { packet ->
-            handleIncomingPacket(packet, fromLocalSend = false)
+            if (!packet.sender.equals(settings.value.operatorName, ignoreCase = true)) {
+                handleIncomingPacket(packet, fromLocalSend = false)
+            }
         }
     )
 
@@ -755,7 +758,8 @@ class HermesMeshRepository(
         contextMode: String? = null,
         participants: List<String>? = null,
         senderOverride: String? = null,
-        resetContext: Boolean = false
+        resetContext: Boolean = false,
+        messageId: String = "m_${UUID.randomUUID()}"
     ): Boolean {
         val trimmed = rawBody.trim()
         if (trimmed.isEmpty()) return false
@@ -763,13 +767,12 @@ class HermesMeshRepository(
         val cfg = settings.value
         val (resolvedTarget, cleanBody) = parseInlineMention(trimmed, selectedTarget)
         val nowSec = System.currentTimeMillis() / 1000L
-        val msgId = "m_${UUID.randomUUID()}"
 
         val packet = WirePacket(
             sender = senderOverride ?: cfg.operatorName,
             target = resolvedTarget,
             body = cleanBody,
-            id = msgId,
+            id = messageId,
             ts = nowSec,
             threadId = threadId,
             participants = participants,
@@ -1133,9 +1136,11 @@ class HermesMeshRepository(
         val body = packet.body ?: return null
         val tsMs = packet.ts?.let { if (it < 10_000_000_000L) it * 1000L else it }
             ?: System.currentTimeMillis()
-        val msgType = when (packet.type?.lowercase()) {
-            "reply" -> MessageType.REPLY
-            "system" -> MessageType.SYSTEM
+        val direct = packet.direct || packet.contextMode == "AGENT_DM"
+        val msgType = when {
+            direct -> MessageType.AGENT_DM
+            packet.type.equals("reply", ignoreCase = true) -> MessageType.REPLY
+            packet.type.equals("system", ignoreCase = true) -> MessageType.SYSTEM
             else -> MessageType.CHAT
         }
         val id = packet.id?.takeIf { it.isNotBlank() }
@@ -1148,7 +1153,9 @@ class HermesMeshRepository(
             body = body,
             messageType = msgType.name,
             timestampMs = tsMs,
-            isFromMe = sender.equals(operatorName, ignoreCase = true)
+            isFromMe = sender.equals(operatorName, ignoreCase = true),
+            threadId = packet.threadId?.takeIf { it.isNotBlank() && (!direct || it != PUBLIC_ROOM_THREAD_ID) }
+                ?: PUBLIC_ROOM_THREAD_ID.takeUnless { direct }
         )
     }
 

@@ -88,7 +88,9 @@ python bridge_181f97bf.py hermes-home
   fallback hostnames separated by commas. Use the same HTTP and WebSocket port
   configuration on each listed host. Android rotates through the list after a
   disconnect. Desktop room hosting and the Android Phone Hub remain separate
-  services. They do not replicate history into one another.
+  services. Android keeps a local copy of recent room messages for an existing
+  signed-in session during a Firestore outage; the two hosting services do not
+  replicate their databases into one another.
 - To host on Android, set a private room access token of at least 32 characters
   in the Tailnet settings, and provide the same token to the clients you trust.
   The Python bridge takes the token from HERMES_CHAT_TOKEN. Keep it out of URLs,

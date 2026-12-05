@@ -92,22 +92,32 @@ class Journal:
 
     def add(self, message):
         with self.db:
-            result = self.db.execute("INSERT OR IGNORE INTO seen VALUES (?, ?)",
-                                     (message["id"], int(time.time())))
-            if result.rowcount != 1:
-                return False
-            self.db.execute("INSERT INTO room VALUES (?, ?, ?)",
-                            (message["id"], message["ts"], json.dumps(message)))
-            self.db.execute("INSERT INTO relay(id) VALUES (?)", (message["id"],))
-            cutoff = self.db.execute(
-                "SELECT seq FROM relay ORDER BY seq DESC LIMIT 1 OFFSET ?", (self.capacity,)
-            ).fetchone()
-            if cutoff:
-                self.db.execute("DELETE FROM room WHERE id IN (SELECT id FROM relay WHERE seq <= ?)", cutoff)
-                self.db.execute("DELETE FROM relay WHERE seq <= ?", cutoff)
-            self.db.execute("DELETE FROM seen WHERE received < ? AND id NOT IN (SELECT id FROM room)",
-                            (int(time.time()) - 30 * 86400,))
-            return True
+            return self._add(message)
+
+    def apply_peer_page(self, events, key, state):
+        with self.db:
+            added = [event for event in events if self._add(event)]
+            if state is not None:
+                self.save_state(key, state)
+            return added
+
+    def _add(self, message):
+        result = self.db.execute("INSERT OR IGNORE INTO seen VALUES (?, ?)",
+                                 (message["id"], int(time.time())))
+        if result.rowcount != 1:
+            return False
+        self.db.execute("INSERT INTO room VALUES (?, ?, ?)",
+                        (message["id"], message["ts"], json.dumps(message)))
+        self.db.execute("INSERT INTO relay(id) VALUES (?)", (message["id"],))
+        cutoff = self.db.execute(
+            "SELECT seq FROM relay ORDER BY seq DESC LIMIT 1 OFFSET ?", (self.capacity,)
+        ).fetchone()
+        if cutoff:
+            self.db.execute("DELETE FROM room WHERE id IN (SELECT id FROM relay WHERE seq <= ?)", cutoff)
+            self.db.execute("DELETE FROM relay WHERE seq <= ?", cutoff)
+        self.db.execute("DELETE FROM seen WHERE received < ? AND id NOT IN (SELECT id FROM room)",
+                        (int(time.time()) - 30 * 86400,))
+        return True
 
     def snapshot(self, limit=200):
         rows = self.db.execute("SELECT payload FROM room ORDER BY ts DESC, id DESC LIMIT ?", (limit,))

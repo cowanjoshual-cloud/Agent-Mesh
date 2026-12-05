@@ -24,6 +24,8 @@ enum class MessageType {
     AGENT_DM
 }
 
+const val PUBLIC_ROOM_THREAD_ID = "all_hands"
+
 enum class ThreadMode {
     ALL_HANDS,
     MULTI_SELECT,

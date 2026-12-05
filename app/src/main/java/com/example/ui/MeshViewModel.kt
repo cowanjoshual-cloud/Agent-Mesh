@@ -24,6 +24,7 @@ import com.example.model.DiscoveredAgent
 import com.example.model.LayoutDensity
 import com.example.model.LiveBlueprintState
 import com.example.model.MessageType
+import com.example.model.PUBLIC_ROOM_THREAD_ID
 import com.example.model.TailnetSettings
 import com.example.model.TailscaleLinkState
 import com.example.model.ThreadMode
@@ -38,6 +39,7 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -76,7 +78,7 @@ data class MeshUiState(
         get() = threads.firstOrNull { it.id == activeThreadId }
 }
 
-const val DEFAULT_ALL_HANDS_THREAD_ID = "all_hands"
+const val DEFAULT_ALL_HANDS_THREAD_ID = PUBLIC_ROOM_THREAD_ID
 const val DEFAULT_JARVIS_THREAD_ID = "jarvis_command"
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -107,11 +109,31 @@ class MeshViewModel(
 
     private val activeMessagesFlow: StateFlow<List<MeshMessageCloud>> = activeThreadIdFlow
         .flatMapLatest { threadId ->
-            cloudRepository.observeThreadMessages(currentUserId, threadId)
+            val cloudMessages = cloudRepository.observeThreadMessages(currentUserId, threadId)
+                .onStart { emit(emptyList()) }
                 .catch { error ->
                     handleFirestoreStreamError("messages", error)
                     emit(emptyList())
                 }
+            combine(meshRepository.messages, cloudMessages) { local, cloud ->
+                val localMessages = local.asSequence().filter { it.threadId == threadId }.map { message ->
+                    MeshMessageCloud(
+                        id = message.id,
+                        threadId = threadId,
+                        sender = message.sender,
+                        target = message.target,
+                        body = message.body,
+                        messageType = message.messageType,
+                        fromMe = message.isFromMe,
+                        timestampMs = message.timestampMs
+                    )
+                }
+                (cloud.asSequence() + localMessages)
+                    .distinctBy { it.id }
+                    .sortedBy { it.timestampMs }
+                    .toList()
+                    .takeLast(250)
+            }
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -311,8 +333,12 @@ class MeshViewModel(
                 val packet = event.packet
                 val sender = packet.sender?.trim().orEmpty()
                 val body = packet.body ?: return@collect
-                val configuredThread = packet.threadId?.takeIf { id -> threadsFlow.value.any { it.id == id } }
                 val isDirect = packet.direct || packet.contextMode == ThreadMode.AGENT_DM.name
+                val configuredThread = packet.threadId?.takeIf { id ->
+                    threadsFlow.value.any { thread ->
+                        thread.id == id && (!isDirect || thread.resolvedMode() == ThreadMode.AGENT_DM)
+                    }
+                }
                 val threadId = configuredThread ?: if (isDirect) {
                     activeThreadIdFlow.value.takeIf { id ->
                         threadsFlow.value.any { thread ->
@@ -586,6 +612,7 @@ class MeshViewModel(
         val thread = uiState.value.activeThread
         val threadId = activeThreadIdFlow.value
         val targets = selectedTargetsFlow.value
+        if (thread?.resolvedMode() == ThreadMode.AGENT_DM && thread.participants.isEmpty()) return false
         val resolvedTarget = overrideTarget ?: when {
             thread?.resolvedMode() == ThreadMode.AGENT_DM && thread.participants.isNotEmpty() ->
                 thread.participants.first()
@@ -594,19 +621,22 @@ class MeshViewModel(
             else -> "@all"
         }
 
+        val messageId = "m_${UUID.randomUUID()}"
         val sent = meshRepository.sendChatMessage(
             rawBody = body,
             selectedTarget = resolvedTarget,
             threadId = threadId,
             contextMode = thread?.mode ?: ThreadMode.ALL_HANDS.name,
             participants = targets.toList().ifEmpty { thread?.participants },
-            resetContext = resetContext
+            resetContext = resetContext,
+            messageId = messageId
         )
 
+        if (!sent) return false
         viewModelScope.launch {
             cloudRepository.addMessageToThread(
                 threadId = threadId,
-                messageId = "u_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}",
+                messageId = messageId,
                 sender = meshRepository.settings.value.operatorName,
                 target = resolvedTarget,
                 body = body,

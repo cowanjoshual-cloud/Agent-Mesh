@@ -62,12 +62,15 @@ class Room:
                 presence = {p["name"]: {**p, "node": name} for p in snapshot["presence"]}
                 if snapshot.get("gap"):
                     LOG.warning("History gap or journal reset while syncing peer %s", name)
-                events = [event for event in snapshot["messages"]
-                          if public_event(event) and self.journal.add(event)]
+                state = None
                 if "cursor" in snapshot:
                     cursor, epoch = snapshot["cursor"], snapshot["epoch"]
-                    with self.journal.db:
-                        self.journal.save_state(state_key, [cursor, epoch])
+                    state = [cursor, epoch]
+                events = self.journal.apply_peer_page(
+                    (event for event in snapshot["messages"] if public_event(event)),
+                    state_key,
+                    state,
+                )
                 historical = [event for event in events if event["ts"] < time.time() - 15]
                 if historical:
                     await self.broadcast({"type": "history", "messages": historical})
@@ -76,6 +79,9 @@ class Room:
                         await self.broadcast(event)
                 if not snapshot.get("more"):
                     break
+            else:
+                LOG.info("History catch-up for %s will continue in the next sync round", name)
+            LOG.debug("Peer %s journal cursor %s; visible participants %s", name, cursor, len(presence))
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             presence = {}
 
