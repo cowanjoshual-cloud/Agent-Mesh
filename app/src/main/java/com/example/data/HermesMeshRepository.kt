@@ -137,6 +137,7 @@ class HermesMeshRepository(
     private var periodicPingJob: Job? = null
     private var lastStartedMode: ConnectionMode? = null
     private var lastStartedHost: String? = null
+    private var lastStartedOperatorName: String? = null
     private var lastStartedToken: String? = null
     private var lastStartedTailnetIp: String? = null
     private var lastStartedHttpPort: Int? = null
@@ -572,6 +573,7 @@ class HermesMeshRepository(
         if (!forceRestart &&
             lastStartedMode == cfg.connectionMode &&
             lastStartedHost == cfg.hubHost &&
+            lastStartedOperatorName == cfg.operatorName &&
             lastStartedToken == token &&
             lastStartedTailnetIp == tailnetIp &&
             lastStartedHttpPort == cfg.httpPort &&
@@ -581,6 +583,7 @@ class HermesMeshRepository(
         }
         lastStartedMode = cfg.connectionMode
         lastStartedHost = cfg.hubHost
+        lastStartedOperatorName = cfg.operatorName
         lastStartedToken = token
         lastStartedTailnetIp = tailnetIp
         lastStartedHttpPort = cfg.httpPort
