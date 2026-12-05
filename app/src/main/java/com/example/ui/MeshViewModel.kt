@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.BlueprintPatchSpec
 import com.example.ai.JarvisActionPlan
+import com.example.ai.JarvisActionPolicy
 import com.example.ai.JarvisOrchestrator
 import com.example.ai.JarvisVoiceEngine
 import com.example.ai.RulePatchSpec
@@ -32,11 +33,14 @@ import com.example.model.TransportStatus
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
@@ -263,10 +267,14 @@ class MeshViewModel(
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), MeshUiState())
 
+    private data class JarvisObservation(val text: String, val threadId: String)
+    private val jarvisObservations = Channel<JarvisObservation>(Channel.CONFLATED)
+
     init {
         bootstrapSession()
         observeVoiceSettings()
         observeIncomingWirePackets()
+        observeJarvisOpportunities()
     }
 
     private fun bootstrapSession() {
@@ -323,8 +331,6 @@ class MeshViewModel(
                 }
         }
     }
-
-    private var autonomousEvaluation: kotlinx.coroutines.Job? = null
 
     private fun observeIncomingWirePackets() {
         viewModelScope.launch {
@@ -411,26 +417,13 @@ class MeshViewModel(
                     }
                 }
 
-                // Autonomous Jarvis: when enabled, let Jarvis evaluate and act on agent messages
                 if (meshRepository.settings.value.jarvisAutonomousMode &&
-                    autonomousEvaluation?.isActive != true &&
-                    !packet.direct && packet.contextMode != "AGENT_DM" &&
+                    !isDirect &&
                     sender.isNotEmpty() &&
                     !sender.equals(meshRepository.settings.value.operatorName, ignoreCase = true) &&
                     !sender.equals("Jarvis", ignoreCase = true)
                 ) {
-                    val recentSummary = "$sender: ${body.take(1000)}"
-                    autonomousEvaluation = viewModelScope.launch {
-                        evaluateJarvisAutonomous(
-                            operatorName = meshRepository.settings.value.operatorName,
-                            tailscaleLink = meshRepository.tailscaleLink.value,
-                            slots = meshRepository.agentSlots.value,
-                            runtimes = meshRepository.runtimeStates.value,
-                            recentMessagesSummary = recentSummary,
-                            blueprint = blueprintFlow.value,
-                            triggeringThreadId = threadId
-                        )
-                    }
+                    jarvisObservations.trySend(JarvisObservation("$sender: ${body.take(1000)}", threadId))
                 }
             }
         }
@@ -698,157 +691,50 @@ class MeshViewModel(
     private suspend fun executeJarvisPlan(
         plan: JarvisActionPlan,
         threadId: String,
-        speakResult: Boolean
+        speakResult: Boolean,
+        autonomous: Boolean = false
     ) {
-        // Model output is a proposal, not an authorization token. Keep discovery,
-        // status pings and opening OS settings available; gate all side effects.
-        val permittedActions = setOf("NONE", "RUN_DISCOVERY", "PING_NODES", "OPEN_TAILSCALE", "GATHER_AND_REPORT")
-        if (plan.actionType !in permittedActions) {
-            speakAndLogJarvis(
-                "Jarvis proposed ${plan.actionType}, but did not execute it. " +
-                    "Operator approval is required. Proposed response: ${plan.spokenReply}",
-                threadId,
-                speakResult
-            )
+        if (!JarvisActionPolicy.permits(plan.actionType, autonomous)) {
+            speakAndLogJarvis("Jarvis proposed a mesh action for operator review.", threadId, speakResult)
             return
         }
-
         speakAndLogJarvis(plan.spokenReply, threadId, speakResult)
-
         when (plan.actionType) {
-            "CREATE_THREAD" -> {
-                val mode = ThreadMode.entries.firstOrNull { it.name == plan.threadMode }
-                    ?: if (plan.participants.size == 2) ThreadMode.AGENT_DM else ThreadMode.MULTI_SELECT
-                createNewConversation(
-                    title = plan.threadTitle ?: if (mode == ThreadMode.AGENT_DM) {
-                        "DM: ${plan.participants.joinToString(" â†” ")}"
-                    } else {
-                        "Squad: ${plan.participants.joinToString(", ")}"
-                    },
-                    mode = mode,
-                    participants = plan.participants,
-                    autoRelayTurns = plan.autoRelayTurns ?: if (mode == ThreadMode.AGENT_DM) 4 else 0,
-                    initialPrompt = plan.messageBody.orEmpty()
-                )
-            }
-
-            "SEND_MESSAGE" -> {
-                val body = plan.messageBody ?: return
-                val target = plan.messageTarget
-                    ?: plan.participants.takeIf { it.isNotEmpty() }?.joinToString(",")
-                    ?: "@all"
-                sendOperatorMessage(body, overrideTarget = target, resetContext = false)
-            }
-
             "RUN_DISCOVERY" -> runJarvisAutoDiscovery()
-            "PING_NODES" -> meshRepository.pingAllAgents()
+            "PING_NODES", "GATHER_AND_REPORT" -> meshRepository.pingAllAgents()
             "OPEN_TAILSCALE" -> meshRepository.tailscaleMonitor.openTailscaleOrVpnSettings()
-            "PAUSE_DM" -> cloudRepository.updateThreadRelay(threadId, 0, true)
-            "RESUME_DM" -> cloudRepository.updateThreadRelay(threadId, 4, false)
-            "ROLLBACK_BLUEPRINT" -> rollbackBlueprint()
-            "RESHAPE_APP" -> {
-                plan.blueprintPatch?.let { applyPatchAndSave(it, "Jarvis: ${it.themeName ?: "Live Reshape"}") }
-                plan.newRule?.let { saveRuleSpec(it) }
-                plan.newWidget?.let { spec ->
-                    cloudRepository.saveWidget(
-                        widgetId = "w_${UUID.randomUUID().toString().take(8)}",
-                        title = spec.title,
-                        widgetType = spec.widgetType,
-                        targetAgent = spec.targetAgent,
-                        commandText = spec.commandText,
-                        accentHex = spec.accentHex,
-                        orderIndex = widgetsFlow.value.size
-                    )
-                }
-            }
-            "ADD_RULE" -> plan.newRule?.let { saveRuleSpec(it) }
-            "ADD_WIDGET" -> plan.newWidget?.let { spec ->
-                cloudRepository.saveWidget(
-                    widgetId = "w_${UUID.randomUUID().toString().take(8)}",
-                    title = spec.title,
-                    widgetType = spec.widgetType,
-                    targetAgent = spec.targetAgent,
-                    commandText = spec.commandText,
-                    accentHex = spec.accentHex,
-                    orderIndex = widgetsFlow.value.size
-                )
-            }
-            "RELAY_BETWEEN_AGENTS" -> {
-                plan.relayTo?.takeIf { it.isNotBlank() }?.let { to ->
-                    val context = plan.relayContext ?: "Here is context:"
-                    val body = "[Jarvis relay] $context"
-                    meshRepository.sendChatMessage(
-                        rawBody = body,
-                        selectedTarget = to,
-                        threadId = threadId,
-                        contextMode = ThreadMode.MULTI_SELECT.name,
-                        senderOverride = "Jarvis"
-                    )
-                }
-            }
-            "GATHER_AND_REPORT" -> {
-                meshRepository.pingAllAgents()
-            }
-            "BROADCAST_TO_ALL" -> {
-                plan.broadcastBody?.takeIf { it.isNotBlank() }?.let { body ->
-                    meshRepository.sendChatMessage(
-                        rawBody = body,
-                        selectedTarget = "@all",
-                        threadId = threadId,
-                        contextMode = ThreadMode.ALL_HANDS.name,
-                        senderOverride = "Jarvis"
-                    )
-                }
-            }
-            "FOLLOW_UP_ON_AGENT" -> {
-                plan.followUpAgent?.takeIf { it.isNotBlank() }?.let { agent ->
-                    val prompt = plan.followUpPrompt ?: "Any update?"
-                    meshRepository.sendChatMessage(
-                        rawBody = prompt,
-                        selectedTarget = agent,
-                        threadId = threadId,
-                        contextMode = ThreadMode.AGENT_DM.name,
-                        senderOverride = "Jarvis"
-                    )
-                }
-            }
         }
     }
 
-    private suspend fun evaluateJarvisAutonomous(
-        operatorName: String,
-        tailscaleLink: TailscaleLinkState,
-        slots: List<AgentSlotEntity>,
-        runtimes: Map<Int, AgentRuntimeState>,
-        recentMessagesSummary: String,
-        blueprint: LiveBlueprintState,
-        triggeringThreadId: String
-    ) {
-        val result = jarvisOrchestrator.evaluateAutonomousOpportunity(
-            operatorName = operatorName,
-            tailscaleLink = tailscaleLink,
-            slots = slots,
-            runtimes = runtimes,
-            recentMessagesSummary = recentMessagesSummary,
-            blueprint = blueprint
-        )
-        result.onSuccess { plan ->
-            plan?.let { p ->
-                jarvisThinkingFlow.value = false
-                if (!meshRepository.settings.value.jarvisAutonomousMode) return@onSuccess
-                if (p.actionType in setOf("PING_NODES", "GATHER_AND_REPORT")) {
-                    executeJarvisPlan(p, triggeringThreadId, speakResult = true)
-                } else {
-                    speakAndLogJarvis("Jarvis proposed a mesh action for operator review.", triggeringThreadId)
+    private fun observeJarvisOpportunities() {
+        viewModelScope.launch {
+            meshRepository.settings.map { it.jarvisAutonomousMode }.distinctUntilChanged().collectLatest { enabled ->
+                if (!enabled) {
+                    jarvisObservations.tryReceive()
+                    return@collectLatest
+                }
+                for (observation in jarvisObservations) {
+                    val result = jarvisOrchestrator.evaluateAutonomousOpportunity(
+                        operatorName = meshRepository.settings.value.operatorName,
+                        tailscaleLink = meshRepository.tailscaleLink.value,
+                        slots = meshRepository.agentSlots.value,
+                        runtimes = meshRepository.runtimeStates.value,
+                        recentMessagesSummary = observation.text,
+                        blueprint = blueprintFlow.value
+                    )
+                    result.onSuccess { plan ->
+                        if (plan != null && meshRepository.settings.value.jarvisAutonomousMode) {
+                            executeJarvisPlan(plan, observation.threadId, speakResult = true, autonomous = true)
+                        }
+                    }.onFailure { error ->
+                        Log.w(TAG, "Autonomous Jarvis evaluation failed", error)
+                    }
                 }
             }
-        }.onFailure { err ->
-            Log.w(TAG, "Autonomous Jarvis evaluation failed", err)
         }
     }
 
     fun setJarvisAutonomousMode(enabled: Boolean) {
-        if (!enabled) autonomousEvaluation?.cancel()
         meshRepository.updateSettings { it.copy(jarvisAutonomousMode = enabled) }
         val line = if (enabled) {
             "Jarvis autonomous mode is on. I will monitor the mesh and flag actions for your review."
