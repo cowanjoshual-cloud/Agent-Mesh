@@ -78,6 +78,8 @@ test("UserProfile: owner create, partial update, immutable fields, and cross-use
     })
   );
 
+  await assertSucceeds(aliceDb.collection("users").doc(ALICE_UID).update({ jarvisAutonomousMode: true }));
+  await assertFails(aliceDb.collection("users").doc(ALICE_UID).update({ jarvisAutonomousMode: "true" }));
   await assertFails(bobDb.collection("users").doc(ALICE_UID).get());
 });
 
@@ -172,6 +174,34 @@ test("MeshThread and MeshMessage: isolated thread creation, parent existence gat
   );
 
   await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("threads").get());
+});
+
+test("Thread deletion blocks new messages while allowing retryable cleanup", async () => {
+  const db = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const thread = db.collection("users").doc(ALICE_UID).collection("threads").doc("deleting_thread");
+  const time = new Date(Date.now() - 1000);
+  const message = {
+    userId: ALICE_UID, threadId: thread.id, sender: "Operator", target: "@all", body: "Message",
+    messageType: "CHAT", fromMe: true, timestampMs: time.getTime(), createdAt: time,
+  };
+
+  await assertSucceeds(thread.set({
+    userId: ALICE_UID, title: "Cleanup test", mode: "ALL_HANDS", participants: [],
+    autoRelayTurns: 0, paused: false, createdAt: time, updatedAt: time,
+  }));
+  await assertFails(thread.delete());
+  await assertSucceeds(thread.collection("messages").doc("before").set(message));
+
+  const simultaneous = db.batch();
+  simultaneous.update(thread, { deleting: true });
+  simultaneous.set(thread.collection("messages").doc("racing"), message);
+  await assertFails(simultaneous.commit());
+
+  await assertSucceeds(thread.update({ deleting: true }));
+  await assertFails(thread.update({ deleting: false }));
+  await assertFails(thread.collection("messages").doc("after").set(message));
+  await assertSucceeds(thread.collection("messages").doc("before").delete());
+  await assertSucceeds(thread.delete());
 });
 
 test("AppBlueprint, DynamicRule, and DynamicWidget: live reshaping schema enforcement & isolation", async () => {

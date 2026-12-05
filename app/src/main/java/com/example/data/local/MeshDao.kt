@@ -38,6 +38,9 @@ interface ChatMessageDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertMessages(messages: List<ChatMessageEntity>)
 
+    @Query("DELETE FROM chat_messages WHERE threadId = :threadId")
+    suspend fun clearThread(threadId: String)
+
     @Query("DELETE FROM chat_messages")
     suspend fun clearAll()
 

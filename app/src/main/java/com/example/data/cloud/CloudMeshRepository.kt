@@ -188,8 +188,17 @@ class CloudMeshRepository(
             val cleanId = sanitizeId(threadId)
             val threadRef = db.collection("users").document(uid).collection("threads").document(cleanId)
             docPath = threadRef.path
-            // Firestore does not cascade-delete subcollections when a parent document is removed.
-            // Drain the complete message collection in bounded batches before deleting the thread.
+            // Mark the thread first so a concurrent client cannot add messages while pages are drained.
+            db.runTransaction { transaction ->
+                val thread = transaction.get(threadRef)
+                if (thread.exists() && thread.getBoolean("deleting") != true) {
+                    transaction.update(threadRef, mapOf(
+                        "deleting" to true,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    ))
+                }
+            }.await()
+            // Firestore does not cascade-delete subcollections.
             val messagesRef = threadRef.collection("messages")
             while (true) {
                 val page = messagesRef.limit(200).get().await()

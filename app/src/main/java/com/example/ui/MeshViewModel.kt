@@ -571,9 +571,11 @@ class MeshViewModel(
     fun deleteThread(threadId: String) {
         if (threadId == DEFAULT_ALL_HANDS_THREAD_ID || threadId == DEFAULT_JARVIS_THREAD_ID) return
         viewModelScope.launch {
-            cloudRepository.deleteThread(threadId)
-            if (activeThreadIdFlow.value == threadId) {
-                activeThreadIdFlow.value = DEFAULT_ALL_HANDS_THREAD_ID
+            cloudRepository.deleteThread(threadId).onSuccess {
+                meshRepository.clearLocalThread(threadId)
+                if (activeThreadIdFlow.value == threadId) activeThreadIdFlow.value = DEFAULT_ALL_HANDS_THREAD_ID
+            }.onFailure { error ->
+                cloudErrorFlow.value = error.localizedMessage ?: "Could not delete this conversation"
             }
         }
     }

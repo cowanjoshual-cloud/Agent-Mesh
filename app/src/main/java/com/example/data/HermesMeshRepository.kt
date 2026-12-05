@@ -616,6 +616,8 @@ class HermesMeshRepository(
         }
     }
 
+    suspend fun clearLocalThread(threadId: String) = messageDao.clearThread(threadId)
+
     fun stopHostingForBackgroundTimeout() {
         if (settings.value.connectionMode == ConnectionMode.PHONE_HUB) {
             phoneHubServer.stop()
