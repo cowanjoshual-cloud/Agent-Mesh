@@ -13,14 +13,52 @@ import tempfile
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
 LOG = logging.getLogger("hermes-mesh-bridge")
 CONTEXT_BUDGET = 10_000
+INBOX_LIMIT = 16
+OUTBOX_LIMIT = 16
 ROOM_TOOLSET = "agora,bot_forge,camofox,clarify,code_execution,computer_use,connections,context_engine,cronjob,delegation,file,image_gen,memory,session_search,skills,terminal,todo,tts,vision,web,mesh_room"
 PASS = "[[PASS]]"
+
+
+class ReplyOutbox:
+    """Bounded reply delivery that survives socket reconnects.
+
+    Replies are queued here instead of being written to the socket directly:
+    a failed send keeps the reply pending so the next connection retries the
+    identical frame, and the hub resolves redelivered replies against its
+    pending-turn map, making retries idempotent.
+    """
+
+    def __init__(self):
+        self.queue = asyncio.Queue(maxsize=OUTBOX_LIMIT)
+        self.pending = None
+
+    def offer(self, result):
+        """Queue one reply frame; False when the outbox is saturated."""
+        try:
+            self.queue.put_nowait(result)
+            return True
+        except asyncio.QueueFull:
+            return False
+
+    async def drain(self, socket):
+        """Send queued replies on one socket; stop keeping pending on failure."""
+        while True:
+            if self.pending is None:
+                self.pending = await self.queue.get()
+            try:
+                await socket.send(json.dumps(self.pending, ensure_ascii=False))
+            except Exception as exc:  # keep the reply; relay reconnects and retries
+                LOG.warning("Reply send failed, kept for retry: %s", exc)
+                return
+            self.pending = None
+            self.queue.task_done()
 
 
 class RoomState:
@@ -191,24 +229,24 @@ async def hermes_reply(executable, prompt, session_id):
 
 
 def room_answer(request, answer, session_id, cursor, participants):
-    result = {"type": "reply", "reply_to": request["id"], "body": answer[:8000],
+    result = {"type": "reply", "id": uuid4().hex, "reply_to": request["id"], "body": answer[:8000],
               "failed": session_id is None, "seen_through": cursor}
     if session_id is None or request.get("mode") not in {"consult", "review"}:
         return result
     text = answer.strip().strip("`").strip()
     if text.upper() == PASS:
-        return {"type": "pass", "reply_to": request["id"], "seen_through": cursor}
+        return {"type": "pass", "id": uuid4().hex, "reply_to": request["id"], "seen_through": cursor}
     marker = re.match(r"\[\[LEAD:\s*([A-Za-z0-9_-]+)\s*\]\]", text, re.IGNORECASE)
     if marker:
         body = text[marker.end():].lstrip(" \r\n\t:–—-")
         if not body:
-            return {"type": "pass", "reply_to": request["id"], "seen_through": cursor}
+            return {"type": "pass", "id": uuid4().hex, "reply_to": request["id"], "seen_through": cursor}
         result["body"] = body[:8000]
         result["nominee"] = next((name for name in participants if name.casefold() == marker[1].casefold()), None)
     return result
 
 
-async def answer_requests(socket, inbox, state, participants, executable):
+async def answer_requests(inbox, outbox, state, participants, executable):
     while True:
         request = await inbox.get()
         session_id, seen = state.session()
@@ -220,12 +258,13 @@ async def answer_requests(socket, inbox, state, participants, executable):
         if next_session:
             state.remember(next_session, cursor)
         result = room_answer(request, reply, next_session, cursor, participants)
-        await socket.send(json.dumps(result, ensure_ascii=False))
+        if not outbox.offer(result):
+            LOG.error("Reply outbox saturated; the answer to room message %s was dropped", request["id"])
         LOG.info("room message %s %s (%s)", request["id"],
                  "failed" if not next_session else result["type"], request.get("mode", "direct"))
 
 
-async def receive(socket, inbox, state, participants):
+async def receive(socket, inbox, outbox, state, participants):
     identified = False
     async for raw in socket:
         try:
@@ -246,21 +285,36 @@ async def receive(socket, inbox, state, participants):
                 state.append([data.get("message")])
             case "room_roster":
                 participants[:] = [item["name"] for item in data.get("participants", []) if item.get("online")]
+            case "room_error":
+                LOG.warning("Hub reported a room error: %s", data.get("body"))
             case "request":
                 if (data.get("target") == state.name and isinstance(data.get("sender"), str)
                         and isinstance(data.get("body"), str) and isinstance(data.get("id"), str)):
                     if identified:
-                        await inbox.put(data)
+                        try:
+                            inbox.put_nowait(data)
+                        except asyncio.QueueFull:
+                            LOG.warning("Inbox saturated at %s entries; request %s from %s answered as failed",
+                                        inbox.maxsize, data["id"], data["sender"])
+                            if not outbox.offer({
+                                "type": "reply", "id": uuid4().hex, "reply_to": data["id"], "failed": True,
+                                "body": "This bridge is busy; the message was not queued.",
+                            }):
+                                LOG.error("Reply outbox also saturated; request %s from %s was dropped",
+                                          data["id"], data["sender"])
                     else:
-                        await socket.send(json.dumps({
-                            "type": "reply", "reply_to": data["id"], "failed": True,
+                        if not outbox.offer({
+                            "type": "reply", "id": uuid4().hex, "reply_to": data["id"], "failed": True,
                             "body": "This bridge needs a hub with shared room sessions.",
-                        }))
+                        }):
+                            LOG.error("Reply outbox saturated; request %s from %s was dropped",
+                                      data["id"], data["sender"])
 
 
 async def relay(state, url, token, executable):
     headers = {"Authorization": f"Bearer {token}"} if token else None
     delay = 2
+    outbox = ReplyOutbox()
     while True:
         try:
             async with connect(url, additional_headers=headers, open_timeout=10) as socket:
@@ -270,18 +324,19 @@ async def relay(state, url, token, executable):
                 }))
                 LOG.info("%s connected to the room", state.name)
                 delay = 2
-                inbox = asyncio.Queue()
+                inbox = asyncio.Queue(maxsize=INBOX_LIMIT)
                 participants = []
-                reader = asyncio.create_task(receive(socket, inbox, state, participants))
-                worker = asyncio.create_task(answer_requests(socket, inbox, state, participants, executable))
+                reader = asyncio.create_task(receive(socket, inbox, outbox, state, participants))
+                worker = asyncio.create_task(answer_requests(inbox, outbox, state, participants, executable))
+                sender = asyncio.create_task(outbox.drain(socket))
                 try:
-                    done, _ = await asyncio.wait((reader, worker), return_when=asyncio.FIRST_COMPLETED)
+                    done, _ = await asyncio.wait((reader, worker, sender), return_when=asyncio.FIRST_COMPLETED)
                     for task in done:
                         task.result()
                 finally:
-                    for task in (reader, worker):
+                    for task in (reader, worker, sender):
                         task.cancel()
-                    await asyncio.gather(reader, worker, return_exceptions=True)
+                    await asyncio.gather(reader, worker, sender, return_exceptions=True)
         except (OSError, TimeoutError, WebSocketException) as exc:
             LOG.warning("Room disconnected: %s", exc)
         LOG.info("Reconnecting in %s seconds", delay)
