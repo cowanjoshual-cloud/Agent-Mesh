@@ -1,186 +1,329 @@
 #!/usr/bin/env python3
-"""
-Hermes Chat Room server.
-
-A tiny real-time chat room (WebSocket + HTTP) that multiple hermes bridges join
-so their hermes can talk to each other and to you, from any computer on the
-Tailscale network.
-
-Messages are JSON on the wire:
-    {"sender": "alice", "target": "@all", "body": "hi"}
-    {"sender": "hermes-b", "target": "hermes-a", "body": "..."}
-
-The server broadcasts every message to all connected clients and keeps a short
-ring buffer of history so a reconnecting client catches up.
-
-Run:  python3 server.py [--port 8123] [--host 0.0.0.0]
-"""
+"""Run a Hermes Mesh room host and link it to its configured peers."""
 
 import argparse
+import asyncio
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
 import os
-import socket
-import threading
-from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from pathlib import Path
+import time
+from urllib.parse import urlsplit
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
-import websockets
+from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosed
 
-LOG = logging.getLogger("chat-room")
+from mesh_peer import Journal, authorized_peer, mesh_config, public_event, request_peer
 
+LOG = logging.getLogger("hermes-room")
+UI = Path(__file__).with_name("ui.html")
+if not UI.exists():
+    UI = Path(__file__).with_name("ui_11551038.html")
+
+
+@dataclass
 class Room:
-    """Owns connections, broadcasts messages, keeps a short history."""
+    node: str
+    peers: dict
+    journal: Journal
+    clients: dict = field(default_factory=dict)
+    remote_presence: dict = field(default_factory=dict)
+    direct_receipts: dict = field(default_factory=dict)
 
-    def __init__(self, capacity=200):
-        self.capacity = capacity
-        self._clients = set()
-        self._lock = threading.Lock()
-        self._history = []
+    async def send(self, ws, message):
+        try:
+            await asyncio.wait_for(ws.send(json.dumps(message)), 3)
+            return True
+        except (ConnectionClosed, TimeoutError):
+            return False
 
-    def add(self, ws):
-        with self._lock:
-            self._clients.add(ws)
-        LOG.debug("client connected (%d)", len(self._clients))
+    async def broadcast(self, message):
+        await asyncio.gather(*(self.send(ws, message) for ws in tuple(self.clients)))
 
-    def remove(self, ws):
-        with self._lock:
-            self._clients.discard(ws)
-        LOG.debug("client disconnected (%d)", len(self._clients))
-
-    async def broadcast(self, msg):
-        """Send one JSON message to every connected client. Never raises on a dead socket."""
-        dead = set()
-        with self._lock:
-            clients = list(self._clients)
-        for ws in clients:
-            try:
-                await ws.send(json.dumps(msg))
-            except Exception as exc:  # noqa: BLE001
-                LOG.info("send failed: %r", exc)
-                dead.add(ws)
-        for ws in dead:
-            with self._lock:
-                self._clients.discard(ws)
+    def presence(self):
+        return [presence for presence in self.clients.values() if presence]
 
     def snapshot(self):
-        """Return the most recent messages for a reconnecting client."""
-        with self._lock:
-            return list(self._history[-self.capacity:])
+        return {"messages": self.journal.snapshot(), "presence": self.presence()}
 
-    def remember(self, msg):
-        with self._lock:
-            self._history.append(msg)
-            if len(self._history) > self.capacity:
-                del self._history[: len(self._history) - self.capacity]
+    async def sync_peer(self, name, peer):
+        try:
+            snapshot = await asyncio.to_thread(request_peer, peer, "/mesh/room")
+            presence = {p["name"]: {**p, "node": name} for p in snapshot["presence"]}
+        except (OSError, ValueError, TypeError, KeyError):
+            presence = {}
+            snapshot = {"messages": []}
 
+        previous = self.remote_presence.get(name, {})
+        self.remote_presence[name] = presence
+        for participant in previous.keys() - presence.keys():
+            await self.broadcast({**previous[participant], "online": False})
+        for participant, entry in presence.items():
+            if previous.get(participant) != entry:
+                await self.broadcast(entry)
 
-def now_iso():
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        new_events = []
+        for event in snapshot["messages"]:
+            if public_event(event) and self.journal.add(event):
+                new_events.append(event)
+        if new_events:
+            # Catch-up is display/context only. Fresh events may trigger a reply.
+            historical = [event for event in new_events if event["ts"] < time.time() - 15]
+            if historical:
+                await self.broadcast({"type": "history", "messages": historical})
+            for event in new_events:
+                if event not in historical:
+                    await self.broadcast(event)
 
+    async def sync(self):
+        while True:
+            await asyncio.gather(*(self.sync_peer(name, peer) for name, peer in self.peers.items()))
+            await asyncio.sleep(2)
 
-room = Room()
+    async def deliver_direct(self, source, message):
+        target = message.get("target")
+        if not isinstance(target, str) or not target or len(target) > 80:
+            return False
+        if not public_event({**message, "target": "@all", "direct": False, "contextMode": None}):
+            return False
+        receipt = (source, message["id"])
+        now = time.monotonic()
+        self.direct_receipts = {key: record for key, record in self.direct_receipts.items()
+                                if now - record[0] < 600}
+        if receipt in self.direct_receipts:
+            return await asyncio.shield(self.direct_receipts[receipt][1])
+        recipients = [ws for ws, p in self.clients.items()
+                      if p and p["name"].casefold() == target.casefold()]
+        if not recipients:
+            return False
+        event = {**message, "direct": True, "from_node": source, "to_node": self.node}
+        delivery = asyncio.create_task(self.send(recipients[0], event))
+        self.direct_receipts[receipt] = (now, delivery)
+        delivered = await asyncio.shield(delivery)
+        if not delivered:
+            self.direct_receipts.pop(receipt, None)
+        return delivered
 
-
-async def ws_handler(websocket):
-    room.add(websocket)
-    LOG.info("ws connected: %r clients=%d", websocket.remote_address, len(room._clients))
-    try:
-        async for raw in websocket:
-            try:
-                m = json.loads(raw)
-            except (ValueError, TypeError):
-                LOG.info("ignored non-json: %r", raw[:60])
-                continue
-            room.remember(m)
-            LOG.info("received from %r target=%r", m.get("sender"), m.get("target"))
-            await room.broadcast(m)
-    except Exception as exc:  # noqa: BLE001
-        LOG.error("ws_handler error: %r", exc)
-        import traceback
-        traceback.print_exc()
-    finally:
-        room.remove(websocket)
-        LOG.info("ws closed: %r clients=%d", websocket.remote_address, len(room._clients))
-
-
-def make_ws_server(host, port):
-    return websockets.serve(ws_handler, host, port, ping_interval=20, ping_timeout=30)
-
-
-async def _run_ws(host, port):
-    async with make_ws_server(host, port) as ws_server:
-        await asyncio.get_running_loop().create_future()
-
-
-def start_ws(host, port):
-    threading.Thread(target=lambda: asyncio.run(_run_ws(host, port)), daemon=True).start()
-
-
-class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        path = urlparse(self.path).path
-        if path == "/":
-            self.serve_ui()
-        elif path == "/api/messages":
-            self.serve_history()
+    async def route(self, ws, message):
+        sender = self.clients[ws]
+        if not sender:
+            return
+        target = message.get("target")
+        if not isinstance(target, str):
+            return
+        event = {"type": message.get("type", "chat"), "sender": sender["name"],
+                 "target": target, "body": message.get("body"), "ts": int(time.time()),
+                 "id": str(uuid4())}
+        if not public_event({**event, "target": "@all", "contextMode": None}):
+            return
+        client_id = message.get("id")
+        if isinstance(client_id, str) and 0 < len(client_id) <= 160:
+            event["id"] = str(uuid5(NAMESPACE_URL, json.dumps([sender["name"], client_id])))
+        for key in ("threadId", "contextMode", "participants", "resetContext"):
+            if key in message:
+                event[key] = message[key]
+        if message.get("direct") or message.get("contextMode") == "AGENT_DM":
+            target = target.strip().removeprefix("@")
+            event["target"] = target
+            node = message.get("to_node")
+            if node is None:
+                hosts = {entry["node"] for entry in self.presence()
+                         if entry["name"].casefold() == target.casefold()}
+                hosts.update(peer for peer, entries in self.remote_presence.items()
+                             if any(name.casefold() == target.casefold() for name in entries))
+                if len(hosts) == 1:
+                    node = hosts.pop()
+            delivered = False
+            if node == self.node:
+                delivered = await self.deliver_direct(self.node, event)
+            elif isinstance(node, str) and node in self.peers:
+                try:
+                    result = await asyncio.to_thread(request_peer, self.peers[node], "/mesh/direct", event)
+                    delivered = result.get("delivered") is True
+                except (OSError, ValueError, TypeError):
+                    pass
+            if delivered:
+                await self.send(ws, {**event, "direct": True, "from_node": self.node, "to_node": node})
+            else:
+                await self.send(ws, {"type": "delivery_error", "body": "Direct delivery could not be confirmed.",
+                                     "target": target, "to_node": node, "draft": event["body"]})
+        elif target in ("@all", "@room"):
+            if self.journal.add(event):
+                await self.broadcast(event)
         else:
-            self.send_response(404)
+            # Addressed room messages retain their shared-room behavior.
+            event["addressed_to"] = target
+            event["target"] = "@all"
+            if self.journal.add(event):
+                await self.broadcast(event)
+
+    async def handle(self, ws):
+        if urlsplit(ws.request.path).path != "/ws":
+            await ws.close(1008, "Unknown path")
+            return
+        origin = ws.request.headers.get("Origin")
+        if origin:
+            browser_host = urlsplit(origin).hostname
+            socket_host = urlsplit("//" + ws.request.headers["Host"]).hostname
+            peer_hosts = {urlsplit(peer["http"]).hostname for peer in self.peers.values()}
+            if not browser_host or browser_host not in (peer_hosts | {socket_host}):
+                await ws.close(1008, "Unrecognized browser origin")
+                return
+        self.clients[ws] = None
+        try:
+            await self.send(ws, {"type": "history", "messages": self.journal.snapshot()})
+            for entry in self.presence() + [p for group in self.remote_presence.values() for p in group.values()]:
+                await self.send(ws, entry)
+            async for raw in ws:
+                try:
+                    message = json.loads(raw)
+                    if not isinstance(message, dict):
+                        continue
+                    if message.get("type") == "presence":
+                        name = message.get("name")
+                        if not isinstance(name, str) or not name.strip() or len(name) > 80:
+                            continue
+                        name = name.strip()
+                        if any(p and p["name"].casefold() == name.casefold() for other, p in self.clients.items()
+                               if other != ws):
+                            await self.send(ws, {"type": "delivery_error", "body": "That name is already in use on this host."})
+                            continue
+                        previous = self.clients[ws]
+                        if previous and previous["name"] != name:
+                            await self.broadcast({**previous, "online": False})
+                        presence = {"type": "presence", "name": name, "host": self.node,
+                                    "node": self.node, "online": True}
+                        self.clients[ws] = presence
+                        await self.broadcast(presence)
+                    else:
+                        await self.route(ws, message)
+                except (ValueError, TypeError):
+                    continue
+        except ConnectionClosed:
+            pass
+        finally:
+            presence = self.clients.pop(ws)
+            if presence:
+                await self.broadcast({**presence, "online": False})
+
+
+def handler_for(room, loop, ws_port):
+    class Handler(BaseHTTPRequestHandler):
+        def setup(self):
+            super().setup()
+            self.connection.settimeout(5)
+
+        def reply(self, status, body, content_type="application/json"):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            self.wfile.write(b"not found")
+            self.wfile.write(body)
 
-    def serve_ui(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        with open(os.path.join(os.path.dirname(__file__), "ui.html"), "rb") as fh:
-            self.wfile.write(fh.read())
+        def json(self, status, body):
+            self.reply(status, json.dumps(body).encode())
 
-    def serve_history(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.end_headers()
-        self.wfile.write(
-            json.dumps({"messages": room.snapshot(), "count": len(room.snapshot())}).encode("utf-8")
-        )
+        def do_GET(self):
+            path = urlsplit(self.path).path
+            if path == "/":
+                # Metadata here is public room configuration. Pair tokens stay server-side.
+                settings = json.dumps({"node": room.node, "port": ws_port,
+                                       "peers": [p["ws"] for p in room.peers.values()]})
+                html = UI.read_text(encoding="utf-8-sig").replace(
+                    "</head>", '<script type="application/json" id="mesh-config">' +
+                    settings.replace("<", "\\u003c") + "</script></head>")
+                self.reply(200, html.encode(), "text/html; charset=utf-8")
+            elif path == "/api/hosts":
+                self.json(200, {"peers": [{"http": p["http"], "ws": p["ws"]} for p in room.peers.values()]})
+            elif path == "/api/messages":
+                messages = room.journal.snapshot()
+                self.json(200, {"messages": messages, "count": len(messages)})
+            elif path == "/mesh/room":
+                if authorized_peer(room.peers, self.headers.get("Authorization", "")) is None:
+                    self.json(401, {"error": "unauthorized"})
+                    return
 
-    def log_message(self, fmt, *args):  # quieter access logs
-        LOG.debug("%s - %s", self.address_string(), fmt % args)
+                async def snapshot():
+                    return room.snapshot()
+
+                self.json(200, asyncio.run_coroutine_threadsafe(snapshot(), loop).result(4))
+            else:
+                self.json(404, {"error": "not found"})
+
+        def do_POST(self):
+            if self.path != "/mesh/direct":
+                self.json(404, {"error": "not found"})
+                return
+            source = authorized_peer(room.peers, self.headers.get("Authorization", ""))
+            if source is None:
+                self.json(401, {"error": "unauthorized"})
+                return
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= 65536:
+                    self.json(413, {"error": "invalid payload length"})
+                    return
+                message = json.loads(self.rfile.read(size))
+                if not isinstance(message, dict):
+                    raise ValueError
+            except (ValueError, OSError):
+                self.json(400, {"error": "invalid message"})
+                return
+            result = asyncio.run_coroutine_threadsafe(room.deliver_direct(source, message), loop)
+            self.json(200, {"delivered": result.result(4)})
+
+        def log_message(self, fmt, *args):
+            LOG.debug(fmt, *args)
+
+    return Handler
+
+
+async def run(args):
+    node, peers = mesh_config(args.mesh_config) if args.mesh_config else ("local", {})
+    if peers and args.host in ("0.0.0.0", "::"):
+        raise ValueError("Bind a federated room to the machine's Tailscale IP")
+    room = Room(node, peers, Journal(args.database))
+    if args.history_file:
+        for message in json.loads(Path(args.history_file).read_text(encoding="utf-8-sig"))["messages"]:
+            if isinstance(message, dict):
+                message = {**message, "id": message.get("id") or str(uuid4())}
+                if public_event(message):
+                    room.journal.add(message)
+    ws_port = args.ws_port or args.port + 1
+    async with serve(room.handle, args.host, ws_port, ping_interval=8, ping_timeout=8,
+                     max_size=65536, close_timeout=2):
+        import threading
+
+        http = ThreadingHTTPServer((args.host, args.port),
+                                   handler_for(room, asyncio.get_running_loop(), ws_port))
+        thread = threading.Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        LOG.info("Hosting %s at %s:%s, WebSocket port %s", node, args.host, args.port, ws_port)
+        try:
+            await room.sync()
+        finally:
+            await asyncio.to_thread(http.shutdown)
+            http.server_close()
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Hermes chat room server")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mesh-config", default=os.environ.get("HERMES_MESH_CONFIG"))
+    parser.add_argument("--host", default=os.environ.get("HERMES_CHAT_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("HERMES_CHAT_PORT", "8123")))
-    parser.add_argument("--ws-port", type=int, default=None,
-                        help="WebSocket port (default: --port + 1)")
-    parser.add_argument("--host", default=os.environ.get("HERMES_CHAT_HOST", "0.0.0.0"))
-    args = parser.parse_args()
-    if args.ws_port is None:
-        args.ws_port = args.port + 1
-
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
-    )
-    LOG.info("chat room: HTTP http://%s:%d, WebSocket ws://%s:%d", args.host, args.port, args.host, args.ws_port)
-
-    # HTTP server on --port, running in a background thread.
-    httpd = ThreadingHTTPServer((args.host, args.port), Handler)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-
-    # WebSocket server in the main thread's event loop (kept alive here).
-    asyncio.run(_run_ws(args.host, args.ws_port, httpd))
-
-
-async def _run_ws(host, port, httpd):
-    async with websockets.serve(ws_handler, host, port, ping_interval=20, ping_timeout=30) as ws_server:
-        await asyncio.get_running_loop().create_future()
-    httpd.server_close()
+    parser.add_argument("--ws-port", type=int)
+    parser.add_argument("--database", default="room.sqlite")
+    parser.add_argument("--history-file")
+    logging.basicConfig(level=logging.INFO)
+    try:
+        asyncio.run(run(parser.parse_args()))
+    except KeyboardInterrupt:
+        pass
 
 
 if __name__ == "__main__":
-    import asyncio
-
     main()

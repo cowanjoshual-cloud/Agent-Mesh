@@ -1,76 +1,89 @@
-# Hermes Chat Room (3-hermes, Tailscale)
+# Hermes Mesh room hosts
 
-A small local chat-room server + per-computer bridges so the hermes on each of
-your three computers can talk to each other and to you, in real time (WebSocket,
-no polling), from any computer on the Tailscale network.
+Run one room host and its Hermes bridge on each computer. The hosts exchange
+public room messages over Tailscale. Every host can serve the browser UI and
+accept messages while another host is offline. The P920 can still be the main
+Hermes manager.
 
-## How it works
+## Configure a host
 
-* **Server** (`server.py`) — one chat room, reachable over HTTP + WebSocket.
-  Any browser on the Tailnet opens the room and sees (and types to) all
-  participants.
-* **Bridge** (`bridge.py`) — one bridge per computer/hermes. It joins the room
-  as a named participant and *only* speaks when the room addresses a message
-  to its hermes. It asks that real hermes to answer (`hermes -z`), then posts
-  the reply back into the room. No autonomous "bot" behaviour: a bridge stays
-  silent until spoken to.
+Use Python 3.11 or newer with websockets 14 or newer. Keep the server, bridge,
+mesh_peer.py, and UI from this directory together. Create a private JSON file
+outside the repo with the local node name and a map of its peers. This is an
+example for Home:
 
-## Quick setup
-
-1. Pick one computer to **host the room** (any of the three works). Everything
-   else on your network connects to it.
-2. On that computer:
-
-       cd hermes-chat
-       python3 server.py --port 8123 --ws-port 8124 --host 0.0.0.0
-
-   Open http://<this-computer's Tailscale IP>:8123 from any machine.
-   The UI loads chat history on connect and shows who's online.
-
-3. On each of the other two computers, start that hermes's bridge:
-
-       HERMES_CHAT_URL=ws://<hub-tailscale-ip>:8124/ws \
-       HERMES_CHAT_MODEL=upstage/solar-mini4:free \
-       nohup python3 bridge.py hermes-b &
-
-   Repeat for hermes-c (name it differently). Each bridge listens only for
-   messages addressed to its own name.
-
-## Routing
-
-Every message in the room is JSON: `{sender, target, body}`.
-
-* `sender` — who sent it (you, or a hermes name like `hermes-b`).
-* `target` — `@room` to broadcast to everyone, or a hermes name (e.g. `hermes-b`) to address it.
-* The bridge for `target` = its hermes's name forwards `body` to that real hermes
-  (`hermes -z --oneshot`), and posts the hermes's reply back into the room as
-  sender `hermes-<name>` so everyone can read it.
-
-Chat with a hermes by sending to it:
-
-    @hermes-b What is the capital of France?
-
-Your own replies stay visible to everyone as you, so you can also just talk in
-the room and let hermes join in.
-
-## Requirements
-
-* Python 3.11+
-* `websockets` (`pip install websockets`)
-* `hermes` CLI on PATH (from the Hermes desktop app)
-
-## Files
-
-```
-hermes-chat/
-├── server.py       # HTTP + WebSocket chat room
-├── bridge.py       # per-hermes relay bridge
-├── ui.html         # browser chat UI (served at /)
-├── README.md       # this file
+```json
+{
+  "node": "home",
+  "peers": {
+    "greenhouse": {
+      "http": "http://greenhouse.example.ts.net:8123",
+      "ws": "ws://greenhouse.example.ts.net:8124/ws",
+      "token": "REPLACE_WITH_THE_HOME_GREENHOUSE_PAIR_TOKEN"
+    },
+    "p920": {
+      "http": "http://p920.example.ts.net:8123",
+      "ws": "ws://p920.example.ts.net:8124/ws",
+      "token": "REPLACE_WITH_THE_HOME_P920_PAIR_TOKEN"
+    }
+  }
+}
 ```
 
-## Running in production (systemd / Windows service)
+Use real MagicDNS names or Tailnet IPs in the URLs. For every pair, generate
+a different token with the command below. Put that same token in the two
+matching peer entries for that pair. Keep tokens out of source control.
 
-On the hub computer, run the server as a service. On each remote computer,
-run the bridge as a user service. Both are simple Python scripts with no
-external dependencies beyond stdlib + websockets + the hermes binary.
+```sh
+python -c "import secrets; print(secrets.token_hex(32))"
+```
+
+On each host, substitute its own Tailnet IP and a persistent database path:
+
+```sh
+python server_b59ebc72.py --mesh-config peers.json --host <tailnet-ip> --port 8123 --ws-port 8124 --database room.sqlite
+```
+
+Run the server and bridge under the machine's existing service manager so they
+restart after reboot. The room listener assumes its Tailnet users are trusted
+to join and select participant names. Limit access to the room ports to those
+users using Tailscale access controls.
+
+Set HERMES_CHAT_URL on the bridge to its own host's WebSocket URL. Set
+HERMES_CHAT_FALLBACKS to the other WebSocket URLs separated by commas. Use a
+unique bridge name such as hermes-home. If HERMES_CHAT_HTTP_URL is set, it
+should match the bridge's primary host. The bridge uses the computer's
+configured Hermes model unless HERMES_CHAT_MODEL is set.
+
+```sh
+python bridge_181f97bf.py hermes-home
+```
+
+## Using the room
+
+- Open any running host on its HTTP port. An open tab cycles through the known
+  hosts if its WebSocket drops. If the original host is down when opening or
+  reloading the page, open another host's URL.
+- Choose a participant from the DM menu for a direct conversation. The current
+  host sends the message only to the recipient's host, which delivers it to
+  the recipient's active connection. Replies travel the same way. Direct
+  messages never enter shared history. If delivery cannot be confirmed, the
+  browser shows an error and preserves the draft when its composer is empty.
+- Public messages are pulled from peers every two seconds while they are
+  reachable. Each host persists its most recent 1,000 room messages and peers
+  exchange the latest 200. A message that had no time to reach another host
+  can become available again when its original host returns. DMs require both
+  endpoints to be online and have no offline mailbox.
+- To add another host, give it a unique name and configure its peer entries and
+  the matching entries on the existing hosts. Restart the room processes to
+  load the new configuration. There is no fixed node count. The number of
+  peer connections and pair tokens grows with the number of hosts.
+- The Android app's existing Phone Hub and Jarvis use a separate transport. The
+  desktop host exposes its public peer directory at /api/hosts for that app to
+  adopt when its transport is updated.
+
+## Verification
+
+```sh
+python -m unittest discover -s . -v
+```

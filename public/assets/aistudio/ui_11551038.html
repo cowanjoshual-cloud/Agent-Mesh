@@ -51,8 +51,8 @@
 </head>
 <body>
   <header class="top">
-    <div class="brand"><b>HERMES</b> · room</div>
-    <div class="sub" id="host">connecting…</div>
+    <div class="brand"><b>HERMES</b> � room</div>
+    <div class="sub" id="host">connecting.</div>
     <select id="to" aria-label="Send to"><option value="@room">Room</option></select>
     <input id="name" placeholder="Your name" value="you" maxlength="24">
     <div class="actions">
@@ -64,7 +64,7 @@
     <div class="log scrollable" id="log"><div class="empty">No messages yet. Pick a recipient and start talking.</div></div>
   </div>
   <div class="bottom">
-    <textarea id="input" placeholder="Type a message. Select a recipient in the top-right, or prefix with @hermes-x."></textarea>
+    <textarea id="input" placeholder="Type a room message or choose a DM recipient."></textarea>
     <button class="send" id="send">Send</button>
   </div>
   <div class="presence" id="pres"></div>
@@ -80,25 +80,19 @@
   const clear = document.getElementById('clear');
   const nameInput = document.getElementById('name');
   let ws = null;
-  let nextId = 0;
   let myName = nameInput.value || 'you';
-  let sentCount = 0;
-  let reconnecting = false;
+  const config = JSON.parse(document.getElementById('mesh-config').textContent);
+  const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const urls = [...new Set([`${protocol}//${location.hostname}:${config.port}/ws`, ...config.peers])];
+  let nextHost = 0;
+  let selectedRecipient = null;
 
   const MSGS = [];
+  const seenMessages = new Set();
+  const presences = {};
 
   function esc(s){return s.replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
 
-  function show(id, me){
-    const div = document.createElement('div');
-    div.className = 'msg' + (me ? ' me' : '');
-    div.innerHTML = `
-      <div class="who"><span class="avatar ${me?'me':''}">${esc(id)}</span></div>
-      <div class="body">${esc(id === 'system'?'':msgBody)}</div>
-      <div class="when">${new Date(ts).toLocaleTimeString()}`}</div>
-    <div class="who">${esc(id)}${me? ' <span class="avatar me">you</span>':''}</div>
-    <div class="when">${new Date(ts).toLocaleTimeString()}</div>
-  `;
   function buildMsg(id, ts, body, me){
     const div = document.createElement('div');
     div.className = 'msg' + (me ? ' me' : '');
@@ -114,66 +108,136 @@
     log.scrollTop = log.scrollHeight;
   }
 
+  function appendMessage(message){
+    if (!message || !message.sender || message.body == null) return;
+    const key = message.id
+      ? `${message.sender}:${message.id}`
+      : JSON.stringify(message);
+    if (seenMessages.has(key)) return;
+    seenMessages.add(key);
+    MSGS.push(message);
+    log.querySelector('.empty')?.remove();
+    const target = String(message.target || '');
+    const addressedToMe = target.split(',').some(name =>
+      name.trim().replace(/^@/, '').toLowerCase() === myName.toLowerCase()
+    );
+    const isMe = message.sender === myName || addressedToMe;
+    buildMsg(
+      String(message.sender) + (message.direct ? ' � DM' : ''),
+      Number(message.ts) || Math.floor(Date.now() / 1000),
+      String(message.body),
+      isMe
+    );
+  }
+
   function renderPresence(presences){
     pres.innerHTML = '';
     Object.values(presences).forEach(p => {
       const d = document.createElement('div');
-      d.innerHTML = `<span><b>${esc(p.name)}</b> · ${esc(p.host || 'local')}</span><div><span title="${esc(p.body||'')}">·</span></div>`;
+      d.innerHTML = `<span><b>${esc(p.name)}</b> � ${esc(p.host || 'local')}</span>`;
       pres.appendChild(d);
     });
   }
 
-  function connect(){
-    // pick the right path: websockets.serve() in this server listens on the
-    // default "/" path, so use that (it also serves /ws aliases for clarity).
-    const q = location.search;
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const hostPort = location.host;
-    const path = q ? '/ws' : '/';
-    if (!ws || ws.readyState !== WebSocket.OPEN){
-      ws = new WebSocket(`${proto}//${hostPort}${path}`);
-      ws.binaryType = 'text';
-      ws.onopen = () => host.textContent = `live · ${new Date().toLocaleTimeString()}`;
-      ws.onmessage = (ev) => {
-        let m = null;
-        try { m = JSON.parse(ev.data); } catch(e) { return; }
-        if (m.type === 'presence'){ /* handled on receipt */ }
-        else if (m.sender && m.body != null){
-          MSGS.push(m);
-          show(m.sender, (m.sender === myName) || (m.target && m.target !== '@room' && m.target === myName));
-        }
-      };
-      ws.onclose = () => {
-        host.textContent = 'reconnecting…';
-        setTimeout(connect, 1200);
-      };
+  function updatePresence(message){
+    if (!message.name || !message.node) return;
+    const key = JSON.stringify([message.node, message.name]);
+    if (message.online === false) delete presences[key];
+    else presences[key] = message;
+    const selected = selectedRecipient;
+    toSel.replaceChildren(new Option('Room', '@room'));
+    for (const [id, person] of Object.entries(presences)){
+      if (person.name !== myName || person.node !== config.node){
+        toSel.add(new Option(`DM ${person.name} � ${person.node}`, id));
+      }
     }
+    if (selected) {
+      if (!presences[selected]) {
+        const [node, name] = JSON.parse(selected);
+        toSel.add(new Option(`DM ${name} � ${node} (offline)`, selected));
+      }
+      toSel.value = selected;
+    }
+    renderPresence(presences);
+  }
+
+  function sendPresence(){
+    if (ws && ws.readyState === WebSocket.OPEN){
+      ws.send(JSON.stringify({type:'presence', name:myName, host:'browser'}));
+    }
+  }
+
+  function connect(){
+    const url = urls[nextHost++ % urls.length];
+    host.textContent = `Connecting to ${new URL(url).host}.`;
+    const socket = new WebSocket(url);
+    ws = socket;
+    const timeout = setTimeout(() => socket.close(), 4500);
+    socket.onopen = () => {
+      clearTimeout(timeout);
+      host.textContent = `Connected to ${new URL(url).host}`;
+      send.disabled = false;
+      sendPresence();
+    };
+    socket.onmessage = ({data}) => {
+      let message;
+      try { message = JSON.parse(data); } catch { return; }
+      if (message.type === 'presence') updatePresence(message);
+      else if (message.type === 'history') message.messages.forEach(appendMessage);
+      else if (message.type === 'delivery_error'){
+        if (!input.value && message.draft && message.target && message.to_node) {
+          selectedRecipient = JSON.stringify([message.to_node, message.target]);
+          if (!Array.from(toSel.options).some(o => o.value === selectedRecipient)) {
+            toSel.add(new Option(`DM ${message.target} � ${message.to_node} (offline)`, selectedRecipient));
+          }
+          toSel.value = selectedRecipient;
+        }
+        host.textContent = message.body;
+        if (!input.value && message.draft) input.value = message.draft;
+      } else appendMessage(message);
+    };
+    socket.onclose = () => {
+      clearTimeout(timeout);
+      send.disabled = true;
+      for (const key of Object.keys(presences)) delete presences[key];
+      toSel.replaceChildren(new Option('Room', '@room'));
+      if (selectedRecipient) {
+        const [node, name] = JSON.parse(selectedRecipient);
+        toSel.add(new Option(`DM ${name} � ${node} (offline)`, selectedRecipient));
+        toSel.value = selectedRecipient;
+      }
+      renderPresence(presences);
+      setTimeout(connect, 750);
+    };
   }
 
   function sendMsg(){
     const body = input.value.trim();
     if (!body || !ws || ws.readyState !== WebSocket.OPEN) return;
-    const target = toSel.value === '@room' ? '@all' : toSel.value;
-    const msg = {sender: myName, target, body, id: 'm' + (++sentCount)};
-    MSGS.push(msg);
-    ws.send(JSON.stringify(msg));
+    const person = presences[selectedRecipient];
+    if (selectedRecipient && !person) {
+      host.textContent = 'The DM recipient is offline.';
+      return;
+    }
+    ws.send(JSON.stringify(person
+      ? {type:'chat', target:person.name, to_node:person.node, direct:true, body}
+      : {type:'chat', target:'@all', body}));
     input.value = '';
     input.focus();
   }
 
+  toSel.addEventListener('change', () => { selectedRecipient = toSel.value === '@room' ? null : toSel.value; });
   input.addEventListener('keydown', e => { if (e.key === 'Enter'){ e.preventDefault(); sendMsg(); }});
   send.addEventListener('click', sendMsg);
+  document.getElementById('focus').addEventListener('click', () => input.focus());
   clear.addEventListener('click', () => { log.innerHTML = `<div class="empty">Room cleared.</div>`; MSGS.length = 0; });
-  nameInput.addEventListener('change', () => { myName = nameInput.value || 'you'; });
+  nameInput.addEventListener('change', () => {
+    myName = nameInput.value || 'you';
+    sendPresence();
+  });
 
+  send.disabled = true;
   connect();
-
-  // Bootstrap: hydrate from server history so the room isn't empty on load.
-  fetch('/api/messages').then(r => r.json()).then(d => {
-    d.messages.forEach(m => { MSGS.push(m); });
-    MSGS.forEach(m => show(m.sender, m.sender === myName));
-    if (!MSGS.length) log.innerHTML = `<div class="empty">No messages yet. Pick a recipient and start talking.</div>`;
-  }).catch(() => {});
 })();
 </script>
 </body>
