@@ -25,6 +25,7 @@ import sys
 import time
 from urllib.parse import urlsplit, urlunsplit
 from urllib.request import Request, urlopen
+from uuid import uuid4
 import websockets
 
 HERMES_BIN = os.environ.get("HERMES_CHAT_BIN", "hermes")
@@ -143,22 +144,61 @@ class Bridge:
         return {"type": "presence", "name": self.name, "host": os.uname().nodename if hasattr(os, "uname") else "local"}
 
     def run(self):
+        try:
+            asyncio.run(self._run())
+        except KeyboardInterrupt:
+            pass
+
+    async def _run(self):
         hosts = (CHAT_URL, *CHAT_FALLBACKS)
+        self.jobs = asyncio.Queue(maxsize=16)
+        self.outbox = asyncio.Queue(maxsize=16)
+        self.pending_reply = None
+        worker = asyncio.create_task(self._answer())
         attempt = 0
-        backoff = 3
-        while True:
-            try:
-                asyncio.run(self._listen(hosts[attempt % len(hosts)]))
-                backoff = 3
-            except KeyboardInterrupt:
-                break
-            except Exception as exc:  # noqa: BLE001
-                import traceback
-                traceback.print_exc()
-                print(f"[bridge:{self.name}] connection error: {exc!r}; reconnecting in {backoff}s", flush=True)
-                time.sleep(backoff)
+        backoff = 1
+        try:
+            while True:
+                try:
+                    await self._listen(hosts[attempt % len(hosts)])
+                    backoff = 1
+                except (OSError, TimeoutError, websockets.exceptions.WebSocketException) as exc:
+                    print(f"[bridge:{self.name}] reconnecting after {exc!r}", flush=True)
+                attempt += 1
+                await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 30)
-            attempt += 1
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    async def _answer(self):
+        while True:
+            message, context = await self.jobs.get()
+            try:
+                reply = await asyncio.to_thread(hermes_reply, message.get("body", ""), context)
+                direct = bool(message.get("direct"))
+                await self.outbox.put({
+                    "id": str(uuid4()),
+                    "type": "reply",
+                    "sender": self.name,
+                    "target": message["sender"] if direct else "@all",
+                    **({"direct": True, "to_node": message["from_node"]} if direct else {}),
+                    **{key: message[key] for key in ("threadId", "contextMode", "participants") if key in message},
+                    "body": reply[:8192],
+                    "ts": int(time.time()),
+                })
+            except Exception as exc:
+                print(f"[bridge:{self.name}] could not process message: {exc!r}", flush=True)
+            finally:
+                self.jobs.task_done()
+
+    async def _send_replies(self, ws):
+        while True:
+            if self.pending_reply is None:
+                self.pending_reply = await self.outbox.get()
+            await ws.send(json.dumps(self.pending_reply, ensure_ascii=False))
+            self.pending_reply = None
+            self.outbox.task_done()
 
     async def _listen(self, uri):
         headers = {"Authorization": f"Bearer {CHAT_TOKEN}"} if CHAT_TOKEN else None
@@ -169,13 +209,14 @@ class Bridge:
                 print(f"[bridge:{self.name}] room history unavailable: {exc}", flush=True)
             await ws.send(json.dumps(self.presence()))
             print(f"[bridge:{self.name}] joined room", flush=True)
+            sender_task = asyncio.create_task(self._send_replies(ws))
             try:
                 async for raw in ws:
                     try:
                         m = json.loads(raw)
                     except (ValueError, TypeError):
                         continue
-                    if not isinstance(m, dict) or m.get("type") in {"presence", "status"}:
+                    if not isinstance(m, dict) or m.get("type") in {"presence", "status", "accepted"}:
                         continue
                     if m.get("type") == "history":
                         known = {entry.get("id") for entry in self.history}
@@ -194,18 +235,15 @@ class Bridge:
                         del self.history[: len(self.history) - 300]
                     if self.should_respond(m):
                         room_context = "" if direct else format_room_context(self.history[:-1])
-                        reply = await asyncio.to_thread(hermes_reply, m.get("body", ""), room_context)
-                        await ws.send(json.dumps({
-                            "type": "reply",
-                            "sender": self.name,
-                            "target": m["sender"] if direct else "@all",
-                            **({"direct": True, "to_node": m["from_node"]} if direct else {}),
-                            "body": reply,
-                            "ts": int(time.time()),
-                        }))
-                        print(f"[bridge:{self.name}] replied -> {reply[:90]}", flush=True)
+                        try:
+                            self.jobs.put_nowait((m, room_context))
+                        except asyncio.QueueFull:
+                            print(f"[bridge:{self.name}] saturated; message was not queued", flush=True)
             except websockets.exceptions.ConnectionClosed:
                 pass
+            finally:
+                sender_task.cancel()
+                await asyncio.gather(sender_task, return_exceptions=True)
 
 
 if __name__ == "__main__":

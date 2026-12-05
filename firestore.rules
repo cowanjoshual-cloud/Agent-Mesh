@@ -38,6 +38,7 @@ service cloud.firestore {
              data.operatorName.size() <= 32 &&
              data.voiceEnabled is bool &&
              data.jarvisAutoBoot is bool &&
+             data.get('jarvisAutonomousMode', false) is bool &&
              data.createdAt is timestamp &&
              data.createdAt <= request.time &&
              data.updatedAt is timestamp &&
@@ -83,6 +84,7 @@ service cloud.firestore {
              data.autoRelayTurns >= 0 &&
              data.autoRelayTurns <= 10 &&
              data.paused is bool &&
+             data.get('deleting', false) is bool &&
              data.createdAt is timestamp &&
              data.createdAt <= request.time &&
              data.updatedAt is timestamp &&
@@ -158,16 +160,22 @@ service cloud.firestore {
              data.name.size() >= 1 &&
              data.name.size() <= 64 &&
              data.triggerType is string &&
-             data.triggerType in ['ON_MESSAGE_RECEIVED', 'ON_KEYWORD', 'ON_AGENT_ONLINE', 'ON_MANUAL_BUTTON'] &&
+             data.triggerType.size() >= 1 &&
+             data.triggerType.size() <= 64 &&
              data.triggerFilter is string &&
              data.triggerFilter.size() <= 128 &&
              data.actionType is string &&
-             data.actionType in ['FORWARD_TO_AGENT', 'SEND_PROMPT', 'SPEAK_TTS', 'START_AGENT_DM', 'APPLY_THEME_PRESET'] &&
+             data.actionType.size() >= 1 &&
+             data.actionType.size() <= 64 &&
              data.actionTarget is string &&
              data.actionTarget.size() <= 64 &&
              data.actionPayload is string &&
              data.actionPayload.size() <= 1000 &&
              data.enabled is bool &&
+             (!data.enabled ||
+               (data.triggerType in ['ON_MESSAGE_RECEIVED', 'ON_KEYWORD'] &&
+                data.actionType in ['FORWARD_TO_AGENT', 'SPEAK_TTS', 'APPLY_THEME_PRESET'] &&
+                (data.triggerType != 'ON_KEYWORD' || data.triggerFilter.size() > 0))) &&
              data.createdAt is timestamp &&
              data.createdAt <= request.time &&
              data.updatedAt is timestamp &&
@@ -202,7 +210,7 @@ service cloud.firestore {
 
       allow create: if isOwner(userId) &&
                        isValidId(userId) &&
-                       incoming().keys().hasAll(['userId', 'operatorName', 'voiceEnabled', 'jarvisAutoBoot', 'jarvisAutonomousMode', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasAll(['userId', 'operatorName', 'voiceEnabled', 'jarvisAutoBoot', 'createdAt', 'updatedAt']) &&
                        incoming().keys().hasOnly(['userId', 'operatorName', 'voiceEnabled', 'jarvisAutoBoot', 'jarvisAutonomousMode', 'createdAt', 'updatedAt']) &&
                        isValidUserProfile(incoming(), userId);
 
@@ -251,9 +259,15 @@ service cloud.firestore {
                          incoming().userId == existing().userId &&
                          incoming().createdAt == existing().createdAt &&
                          isValidMeshThread(incoming(), userId) &&
-                         incoming().diff(existing()).affectedKeys().hasOnly(['title', 'mode', 'participants', 'autoRelayTurns', 'paused', 'updatedAt']);
+                         (
+                           (!existing().get('deleting', false) && !incoming().get('deleting', false) &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['title', 'mode', 'participants', 'autoRelayTurns', 'paused', 'updatedAt'])) ||
+                           (incoming().get('deleting', false) &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['deleting', 'updatedAt']))
+                         );
 
-        allow delete: if isOwner(userId) && isValidId(threadId);
+        allow delete: if isOwner(userId) && isValidId(threadId) &&
+                         (resource == null || existing().get('deleting', false));
 
         match /messages/{messageId} {
           allow get: if isOwner(userId) && isValidId(threadId) && isValidId(messageId);
@@ -263,6 +277,7 @@ service cloud.firestore {
                            isValidId(threadId) &&
                            isValidId(messageId) &&
                            exists(/databases/$(database)/documents/users/$(userId)/threads/$(threadId)) &&
+                           !getAfter(/databases/$(database)/documents/users/$(userId)/threads/$(threadId)).data.get('deleting', false) &&
                            incoming().keys().hasAll(['userId', 'threadId', 'sender', 'target', 'body', 'messageType', 'fromMe', 'timestampMs', 'createdAt']) &&
                            incoming().keys().hasOnly(['userId', 'threadId', 'sender', 'target', 'body', 'messageType', 'fromMe', 'timestampMs', 'createdAt']) &&
                            isValidMeshMessage(incoming(), userId, threadId);

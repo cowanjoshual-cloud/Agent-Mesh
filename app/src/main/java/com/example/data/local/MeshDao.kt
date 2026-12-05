@@ -38,6 +38,9 @@ interface ChatMessageDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertMessages(messages: List<ChatMessageEntity>)
 
+    @Query("DELETE FROM chat_messages WHERE threadId = :threadId")
+    suspend fun clearThread(threadId: String)
+
     @Query("DELETE FROM chat_messages")
     suspend fun clearAll()
 
@@ -47,4 +50,14 @@ interface ChatMessageDao {
         ")"
     )
     suspend fun pruneOlderThan(keepLimit: Int = 250)
+}
+
+@Dao
+interface ProcessedPacketDao {
+    /** Returns the inserted row ID, or -1 when this event ID was already recorded. */
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertIfAbsent(event: ProcessedPacketEntity): Long
+
+    @Query("DELETE FROM processed_packet_ids WHERE processedAtMs < :cutoffMs")
+    suspend fun pruneBefore(cutoffMs: Long)
 }

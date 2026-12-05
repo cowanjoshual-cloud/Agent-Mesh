@@ -12,5 +12,6 @@ data class ChatMessageEntity(
     val body: String,
     val messageType: String = MessageType.CHAT.name,
     val timestampMs: Long = System.currentTimeMillis(),
-    val isFromMe: Boolean = false
+    val isFromMe: Boolean = false,
+    val threadId: String? = null
 )

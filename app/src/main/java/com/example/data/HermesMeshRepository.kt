@@ -1,8 +1,10 @@
 package com.example.data
 
+import android.util.Log
 import com.example.data.local.AgentSlotEntity
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.HermesDatabase
+import com.example.data.local.ProcessedPacketEntity
 import com.example.data.prefs.TailnetPreferences
 import com.example.model.AgentRuntimeState
 import com.example.model.BootStepEvent
@@ -10,6 +12,7 @@ import com.example.model.BootStepStatus
 import com.example.model.ConnectionMode
 import com.example.model.DiscoveredAgent
 import com.example.model.MessageType
+import com.example.model.PUBLIC_ROOM_THREAD_ID
 import com.example.model.PingSource
 import com.example.model.TailnetSettings
 import com.example.model.TailscaleLinkState
@@ -20,6 +23,7 @@ import com.example.network.PhoneHubServer
 import com.example.network.TailnetPeerProbe
 import com.example.network.TailscaleMonitor
 import com.example.network.TailscaleStatusEntry
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -43,6 +47,8 @@ import kotlinx.coroutines.launch
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
+private const val TAG = "HermesMeshRepository"
+
 data class AgentReplyNotificationEvent(
     val sender: String,
     val body: String,
@@ -61,10 +67,13 @@ class HermesMeshRepository(
     val tailscaleMonitor: TailscaleMonitor
 ) {
     private val scope = CoroutineScope(
-        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> }
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, throwable ->
+            Log.e(TAG, "Uncaught repository coroutine exception", throwable)
+        }
     )
     private val slotDao = database.agentSlotDao()
     private val messageDao = database.chatMessageDao()
+    private val processedPacketDao = database.processedPacketDao()
 
     val settings: StateFlow<TailnetSettings> = preferences.settings.stateIn(
         scope = scope,
@@ -122,9 +131,15 @@ class HermesMeshRepository(
 
     private val discoveredApis = ConcurrentHashMap<String, DiscoveredHermesApi>()
     private val workingTimeoutJobs = mutableMapOf<Int, Job>()
+    // Fast in-process duplicate suppression complements the durable Room event-ID journal.
+    // This still does not authenticate the claimed sender or provide cryptographic replay protection.
+    private val seenIncomingPacketIds = ConcurrentHashMap<String, Long>()
     private var periodicPingJob: Job? = null
     private var lastStartedMode: ConnectionMode? = null
     private var lastStartedHost: String? = null
+    private var lastStartedOperatorName: String? = null
+    private var lastStartedToken: String? = null
+    private var lastStartedTailnetIp: String? = null
     private var lastStartedHttpPort: Int? = null
     private var lastStartedWsPort: Int? = null
 
@@ -147,14 +162,18 @@ class HermesMeshRepository(
             }
         },
         onPacketReceived = { packet ->
-            handleIncomingPacket(packet, fromLocalSend = false)
+            if (!packet.sender.equals(settings.value.operatorName, ignoreCase = true)) {
+                handleIncomingPacket(packet, fromLocalSend = false)
+            }
         }
     )
 
     private val phoneHubServer = PhoneHubServer(
         scope = scope,
         historyProvider = {
-            messageDao.getRecentMessagesDesc(200).reversed().map { entity ->
+            messageDao.getRecentMessagesDesc(200).reversed().filter { entity ->
+                entity.target in setOf("@all", "@room") && entity.messageType != MessageType.AGENT_DM.name
+            }.map { entity ->
                 WirePacket(
                     type = if (entity.messageType == MessageType.REPLY.name) "reply" else null,
                     sender = entity.sender,
@@ -549,9 +568,14 @@ class HermesMeshRepository(
     }
 
     private fun startTransport(cfg: TailnetSettings, forceRestart: Boolean = false) {
+        val tailnetIp = tailscaleLink.value.tailscaleIpv4
+        val token = if (cfg.connectionMode == ConnectionMode.CLIENT) cfg.roomClientToken else cfg.hubToken
         if (!forceRestart &&
             lastStartedMode == cfg.connectionMode &&
             lastStartedHost == cfg.hubHost &&
+            lastStartedOperatorName == cfg.operatorName &&
+            lastStartedToken == token &&
+            lastStartedTailnetIp == tailnetIp &&
             lastStartedHttpPort == cfg.httpPort &&
             lastStartedWsPort == cfg.wsPort
         ) {
@@ -559,6 +583,9 @@ class HermesMeshRepository(
         }
         lastStartedMode = cfg.connectionMode
         lastStartedHost = cfg.hubHost
+        lastStartedOperatorName = cfg.operatorName
+        lastStartedToken = token
+        lastStartedTailnetIp = tailnetIp
         lastStartedHttpPort = cfg.httpPort
         lastStartedWsPort = cfg.wsPort
 
@@ -571,17 +598,31 @@ class HermesMeshRepository(
                     hubHost = cfg.hubHost,
                     httpPort = cfg.httpPort,
                     wsPort = cfg.wsPort,
-                    operatorName = cfg.operatorName
+                    operatorName = cfg.operatorName,
+                    authToken = token
                 )
             }
 
             ConnectionMode.PHONE_HUB -> {
+                // Refresh before binding: the hub must bind to the actual Tailscale
+                // address and must never fall back to a wildcard interface.
+                tailscaleMonitor.refresh()
                 phoneHubServer.start(
                     httpPort = cfg.httpPort,
                     wsPort = cfg.wsPort,
-                    tailscaleIp = tailscaleLink.value.tailscaleIpv4
+                    tailscaleIp = tailscaleMonitor.linkState.value.tailscaleIpv4
                 )
             }
+        }
+    }
+
+    suspend fun clearLocalThread(threadId: String) = messageDao.clearThread(threadId)
+
+    fun stopHostingForBackgroundTimeout() {
+        if (settings.value.connectionMode == ConnectionMode.PHONE_HUB) {
+            phoneHubServer.stop()
+            _transportStatus.value = TransportStatus.DISCONNECTED
+            _transportDetail.value = "Android stopped background hosting. Reconnect from settings."
         }
     }
 
@@ -589,7 +630,11 @@ class HermesMeshRepository(
         scope.launch {
             preferences.updateSettings(transform)
             val updated = preferences.settings.first()
-            startTransport(updated)
+            startTransport(
+                updated,
+                forceRestart = updated.connectionMode == ConnectionMode.PHONE_HUB &&
+                    _transportStatus.value != TransportStatus.HOSTING
+            )
         }
     }
 
@@ -700,6 +745,10 @@ class HermesMeshRepository(
                 val intervalSec = settings.value.pingIntervalSec.coerceIn(5, 120)
                 delay(intervalSec * 1000L)
                 tailscaleMonitor.refresh()
+                if (settings.value.connectionMode == ConnectionMode.PHONE_HUB &&
+                    lastStartedTailnetIp != tailscaleLink.value.tailscaleIpv4) {
+                    startTransport(settings.value)
+                }
                 val slots = agentSlots.value.filter { it.tailscaleIp.isNotBlank() }
                 slots.forEach { slot ->
                     launch { pingSingleSlot(slot.slotIndex, slot.tailscaleIp) }
@@ -715,7 +764,8 @@ class HermesMeshRepository(
         contextMode: String? = null,
         participants: List<String>? = null,
         senderOverride: String? = null,
-        resetContext: Boolean = false
+        resetContext: Boolean = false,
+        messageId: String = "m_${UUID.randomUUID()}"
     ): Boolean {
         val trimmed = rawBody.trim()
         if (trimmed.isEmpty()) return false
@@ -723,17 +773,17 @@ class HermesMeshRepository(
         val cfg = settings.value
         val (resolvedTarget, cleanBody) = parseInlineMention(trimmed, selectedTarget)
         val nowSec = System.currentTimeMillis() / 1000L
-        val msgId = "m_${UUID.randomUUID().toString().take(8)}"
 
         val packet = WirePacket(
             sender = senderOverride ?: cfg.operatorName,
             target = resolvedTarget,
             body = cleanBody,
-            id = msgId,
+            id = messageId,
             ts = nowSec,
             threadId = threadId,
             participants = participants,
             contextMode = contextMode,
+            direct = contextMode == "AGENT_DM",
             resetContext = if (resetContext) true else null
         )
 
@@ -741,18 +791,14 @@ class HermesMeshRepository(
             ConnectionMode.CLIENT -> transportClient.sendPacket(packet)
             ConnectionMode.PHONE_HUB -> {
                 phoneHubServer.broadcastPacket(packet)
-                true
             }
         }
 
         if (sent) {
-            handleIncomingPacket(packet, fromLocalSend = senderOverride == null)
-            dispatchHttpHermesFallback(
-                packet = packet,
-                resolvedTarget = resolvedTarget,
-                cleanBody = cleanBody,
-                cfg = cfg
-            )
+            handleIncomingPacket(packet, fromLocalSend = true)
+            if (cfg.connectionMode == ConnectionMode.PHONE_HUB) {
+                dispatchHttpHermesFallback(packet, resolvedTarget, cleanBody, cfg)
+            }
         }
         return sent
     }
@@ -864,12 +910,74 @@ class HermesMeshRepository(
     }
 
     private fun handleIncomingPacket(packet: WirePacket, fromLocalSend: Boolean) {
+        val packetId = packet.id?.trim()?.takeIf { it.isNotEmpty() }
+        if (packetId != null && packetId.length > 128) {
+            Log.w(TAG, "Dropping packet with an oversized event ID")
+            return
+        }
+        if (packetId == null) {
+            handleIncomingPacketAccepted(packet, fromLocalSend)
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        if (seenIncomingPacketIds.putIfAbsent(packetId, now) != null) return
+        if (seenIncomingPacketIds.size > 4096) {
+            val cutoff = now - 30 * 60 * 1000L
+            seenIncomingPacketIds.entries.removeIf { it.value < cutoff }
+            while (seenIncomingPacketIds.size > 4096) {
+                val oldestCandidate = seenIncomingPacketIds.entries.minByOrNull { it.value } ?: break
+                seenIncomingPacketIds.remove(oldestCandidate.key, oldestCandidate.value)
+            }
+        }
+
+        scope.launch {
+            val inserted = try {
+                processedPacketDao.insertIfAbsent(
+                    ProcessedPacketEntity(eventId = packetId, processedAtMs = now)
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (t: Throwable) {
+                Log.e(TAG, "Could not persist packet ID; dropping packet to fail closed", t)
+                return@launch
+            }
+
+            if (inserted == -1L) return@launch
+
+            try {
+                processedPacketDao.pruneBefore(now - 30L * 24 * 60 * 60 * 1000)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (t: Throwable) {
+                Log.w(TAG, "Could not prune old packet IDs", t)
+            }
+
+            handleIncomingPacketAccepted(packet, fromLocalSend)
+        }
+    }
+
+    private fun handleIncomingPacketAccepted(packet: WirePacket, fromLocalSend: Boolean) {
         val type = packet.type?.lowercase()
 
         when (type) {
+            "accepted" -> return
+            "delivery_error" -> {
+                _transportDetail.value = packet.body ?: "Message delivery could not be confirmed"
+                return
+            }
             "presence" -> {
                 val name = packet.name?.trim().orEmpty()
                 val host = packet.host?.trim().orEmpty()
+                if (packet.online == false) {
+                    findSlotByNickname(name)?.let { slot ->
+                        _runtimeStates.update { states ->
+                            states + (slot.slotIndex to (states[slot.slotIndex] ?: AgentRuntimeState(slot.slotIndex))
+                                .copy(isOnline = false, isWorking = false))
+                        }
+                    }
+                    return
+                }
                 if (name.isNotEmpty() && !name.equals(settings.value.operatorName, ignoreCase = true)) {
                     markSlotOnlineFromPresence(name, host, packet.deviceLabel)
                 }
@@ -1034,9 +1142,11 @@ class HermesMeshRepository(
         val body = packet.body ?: return null
         val tsMs = packet.ts?.let { if (it < 10_000_000_000L) it * 1000L else it }
             ?: System.currentTimeMillis()
-        val msgType = when (packet.type?.lowercase()) {
-            "reply" -> MessageType.REPLY
-            "system" -> MessageType.SYSTEM
+        val direct = packet.direct || packet.contextMode == "AGENT_DM"
+        val msgType = when {
+            direct -> MessageType.AGENT_DM
+            packet.type.equals("reply", ignoreCase = true) -> MessageType.REPLY
+            packet.type.equals("system", ignoreCase = true) -> MessageType.SYSTEM
             else -> MessageType.CHAT
         }
         val id = packet.id?.takeIf { it.isNotBlank() }
@@ -1049,7 +1159,9 @@ class HermesMeshRepository(
             body = body,
             messageType = msgType.name,
             timestampMs = tsMs,
-            isFromMe = sender.equals(operatorName, ignoreCase = true)
+            isFromMe = sender.equals(operatorName, ignoreCase = true),
+            threadId = packet.threadId?.takeIf { it.isNotBlank() && (!direct || it != PUBLIC_ROOM_THREAD_ID) }
+                ?: PUBLIC_ROOM_THREAD_ID.takeUnless { direct }
         )
     }
 

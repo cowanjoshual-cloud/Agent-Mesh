@@ -5,10 +5,12 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.BlueprintPatchSpec
 import com.example.ai.JarvisActionPlan
+import com.example.ai.JarvisActionPolicy
 import com.example.ai.JarvisOrchestrator
 import com.example.ai.JarvisVoiceEngine
 import com.example.ai.RulePatchSpec
 import com.example.data.HermesMeshRepository
+import com.example.data.cloud.AutomationRulePolicy
 import com.example.data.cloud.CloudMeshRepository
 import com.example.data.cloud.DynamicRuleCloud
 import com.example.data.cloud.DynamicWidgetCloud
@@ -23,6 +25,7 @@ import com.example.model.DiscoveredAgent
 import com.example.model.LayoutDensity
 import com.example.model.LiveBlueprintState
 import com.example.model.MessageType
+import com.example.model.PUBLIC_ROOM_THREAD_ID
 import com.example.model.TailnetSettings
 import com.example.model.TailscaleLinkState
 import com.example.model.ThreadMode
@@ -30,13 +33,17 @@ import com.example.model.TransportStatus
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -75,7 +82,7 @@ data class MeshUiState(
         get() = threads.firstOrNull { it.id == activeThreadId }
 }
 
-const val DEFAULT_ALL_HANDS_THREAD_ID = "all_hands"
+const val DEFAULT_ALL_HANDS_THREAD_ID = PUBLIC_ROOM_THREAD_ID
 const val DEFAULT_JARVIS_THREAD_ID = "jarvis_command"
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -106,11 +113,31 @@ class MeshViewModel(
 
     private val activeMessagesFlow: StateFlow<List<MeshMessageCloud>> = activeThreadIdFlow
         .flatMapLatest { threadId ->
-            cloudRepository.observeThreadMessages(currentUserId, threadId)
+            val cloudMessages = cloudRepository.observeThreadMessages(currentUserId, threadId)
+                .onStart { emit(emptyList()) }
                 .catch { error ->
                     handleFirestoreStreamError("messages", error)
                     emit(emptyList())
                 }
+            combine(meshRepository.messages, cloudMessages) { local, cloud ->
+                val localMessages = local.asSequence().filter { it.threadId == threadId }.map { message ->
+                    MeshMessageCloud(
+                        id = message.id,
+                        threadId = threadId,
+                        sender = message.sender,
+                        target = message.target,
+                        body = message.body,
+                        messageType = message.messageType,
+                        fromMe = message.isFromMe,
+                        timestampMs = message.timestampMs
+                    )
+                }
+                (cloud.asSequence() + localMessages)
+                    .distinctBy { it.id }
+                    .sortedBy { it.timestampMs }
+                    .toList()
+                    .takeLast(250)
+            }
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -240,10 +267,14 @@ class MeshViewModel(
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), MeshUiState())
 
+    private data class JarvisObservation(val text: String, val threadId: String)
+    private val jarvisObservations = Channel<JarvisObservation>(Channel.CONFLATED)
+
     init {
         bootstrapSession()
         observeVoiceSettings()
         observeIncomingWirePackets()
+        observeJarvisOpportunities()
     }
 
     private fun bootstrapSession() {
@@ -308,12 +339,27 @@ class MeshViewModel(
                 val packet = event.packet
                 val sender = packet.sender?.trim().orEmpty()
                 val body = packet.body ?: return@collect
-                val threadId = packet.threadId?.takeIf { it.isNotBlank() } ?: activeThreadIdFlow.value
+                val isDirect = packet.direct || packet.contextMode == ThreadMode.AGENT_DM.name
+                val configuredThread = packet.threadId?.takeIf { id ->
+                    threadsFlow.value.any { thread ->
+                        thread.id == id && (!isDirect || thread.resolvedMode() == ThreadMode.AGENT_DM)
+                    }
+                }
+                val threadId = configuredThread ?: if (isDirect) {
+                    activeThreadIdFlow.value.takeIf { id ->
+                        threadsFlow.value.any { thread ->
+                            thread.id == id && thread.resolvedMode() == ThreadMode.AGENT_DM &&
+                                thread.participants.any { it.equals(sender, ignoreCase = true) }
+                        }
+                    } ?: return@collect
+                } else {
+                    DEFAULT_ALL_HANDS_THREAD_ID
+                }
                 val msgId = packet.id?.takeIf { it.isNotBlank() }
                     ?: "pkt_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
 
                 val thread = threadsFlow.value.firstOrNull { it.id == threadId }
-                val msgType = if (thread?.resolvedMode() == ThreadMode.AGENT_DM) {
+                val msgType = if (isDirect || thread?.resolvedMode() == ThreadMode.AGENT_DM) {
                     MessageType.AGENT_DM.name
                 } else {
                     MessageType.REPLY.name
@@ -331,12 +377,18 @@ class MeshViewModel(
                 )
 
                 // Check if remote Hermes embedded a live reshape patch
-                jarvisOrchestrator.extractHermesPatch(body)?.let { patch ->
-                    val bpPatch = patch.first
-                    val rulePatch = patch.second
-                    if (bpPatch != null) applyPatchAndSave(bpPatch, "Reshaped by $sender")
-                    if (rulePatch != null) saveRuleSpec(rulePatch)
-                    speakAndLogJarvis("$sender dynamically updated your Mesh blueprint.")
+                // Remote nodes may suggest patches, but incoming chat is untrusted data.
+                // Never apply remote blueprint or automation changes automatically.
+                jarvisOrchestrator.extractHermesPatch(body)?.let { (bpPatch, rulePatch) ->
+                    val proposed = buildList {
+                        if (bpPatch != null) add("blueprint")
+                        if (rulePatch != null) add("automation rule")
+                    }.joinToString(" and ")
+                    if (proposed.isNotBlank()) {
+                        speakAndLogJarvis(
+                            "$sender proposed a $proposed change. It was not applied; operator approval is required."
+                        )
+                    }
                 }
 
                 // Evaluate dynamic automation rules
@@ -347,7 +399,8 @@ class MeshViewModel(
                     thread.resolvedMode() == ThreadMode.AGENT_DM &&
                     !thread.paused &&
                     thread.autoRelayTurns > 0 &&
-                    thread.participants.size >= 2
+                    thread.participants.size >= 2 &&
+                    thread.participants.any { it.equals(sender, ignoreCase = true) }
                 ) {
                     val nextPeer = thread.participants.firstOrNull { !it.equals(sender, ignoreCase = true) }
                     if (nextPeer != null) {
@@ -364,27 +417,13 @@ class MeshViewModel(
                     }
                 }
 
-                // Autonomous Jarvis: when enabled, let Jarvis evaluate and act on agent messages
                 if (meshRepository.settings.value.jarvisAutonomousMode &&
+                    !isDirect &&
                     sender.isNotEmpty() &&
                     !sender.equals(meshRepository.settings.value.operatorName, ignoreCase = true) &&
                     !sender.equals("Jarvis", ignoreCase = true)
                 ) {
-                    val recentSummary = activeMessagesFlow.value.takeLast(10)
-                        .joinToString("\\n") { "${it.sender} -> ${it.target}: ${it.body.take(140)}" }
-                    viewModelScope.launch {
-                        evaluateJarvisAutonomous(
-                            operatorName = meshRepository.settings.value.operatorName,
-                            tailscaleLink = meshRepository.tailscaleLink.value,
-                            slots = meshRepository.agentSlots.value,
-                            runtimes = meshRepository.runtimeStates.value,
-                            recentMessagesSummary = recentSummary,
-                            blueprint = blueprintFlow.value,
-                            triggeringSender = sender,
-                            triggeringBody = body,
-                            triggeringThreadId = threadId
-                        )
-                    }
+                    jarvisObservations.trySend(JarvisObservation("$sender: ${body.take(1000)}", threadId))
                 }
             }
         }
@@ -532,9 +571,11 @@ class MeshViewModel(
     fun deleteThread(threadId: String) {
         if (threadId == DEFAULT_ALL_HANDS_THREAD_ID || threadId == DEFAULT_JARVIS_THREAD_ID) return
         viewModelScope.launch {
-            cloudRepository.deleteThread(threadId)
-            if (activeThreadIdFlow.value == threadId) {
-                activeThreadIdFlow.value = DEFAULT_ALL_HANDS_THREAD_ID
+            cloudRepository.deleteThread(threadId).onSuccess {
+                meshRepository.clearLocalThread(threadId)
+                if (activeThreadIdFlow.value == threadId) activeThreadIdFlow.value = DEFAULT_ALL_HANDS_THREAD_ID
+            }.onFailure { error ->
+                cloudErrorFlow.value = error.localizedMessage ?: "Could not delete this conversation"
             }
         }
     }
@@ -566,6 +607,7 @@ class MeshViewModel(
         val thread = uiState.value.activeThread
         val threadId = activeThreadIdFlow.value
         val targets = selectedTargetsFlow.value
+        if (thread?.resolvedMode() == ThreadMode.AGENT_DM && thread.participants.isEmpty()) return false
         val resolvedTarget = overrideTarget ?: when {
             thread?.resolvedMode() == ThreadMode.AGENT_DM && thread.participants.isNotEmpty() ->
                 thread.participants.first()
@@ -574,19 +616,22 @@ class MeshViewModel(
             else -> "@all"
         }
 
+        val messageId = "m_${UUID.randomUUID()}"
         val sent = meshRepository.sendChatMessage(
             rawBody = body,
             selectedTarget = resolvedTarget,
             threadId = threadId,
             contextMode = thread?.mode ?: ThreadMode.ALL_HANDS.name,
             participants = targets.toList().ifEmpty { thread?.participants },
-            resetContext = resetContext
+            resetContext = resetContext,
+            messageId = messageId
         )
 
+        if (!sent) return false
         viewModelScope.launch {
             cloudRepository.addMessageToThread(
                 threadId = threadId,
-                messageId = "u_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}",
+                messageId = messageId,
                 sender = meshRepository.settings.value.operatorName,
                 target = resolvedTarget,
                 body = body,
@@ -648,143 +693,53 @@ class MeshViewModel(
     private suspend fun executeJarvisPlan(
         plan: JarvisActionPlan,
         threadId: String,
-        speakResult: Boolean
+        speakResult: Boolean,
+        autonomous: Boolean = false
     ) {
+        if (!JarvisActionPolicy.permits(plan.actionType, autonomous)) {
+            speakAndLogJarvis("Jarvis proposed a mesh action for operator review.", threadId, speakResult)
+            return
+        }
         speakAndLogJarvis(plan.spokenReply, threadId, speakResult)
-
         when (plan.actionType) {
-            "CREATE_THREAD" -> {
-                val mode = ThreadMode.entries.firstOrNull { it.name == plan.threadMode }
-                    ?: if (plan.participants.size == 2) ThreadMode.AGENT_DM else ThreadMode.MULTI_SELECT
-                createNewConversation(
-                    title = plan.threadTitle ?: if (mode == ThreadMode.AGENT_DM) {
-                        "DM: ${plan.participants.joinToString(" ↔ ")}"
-                    } else {
-                        "Squad: ${plan.participants.joinToString(", ")}"
-                    },
-                    mode = mode,
-                    participants = plan.participants,
-                    autoRelayTurns = plan.autoRelayTurns ?: if (mode == ThreadMode.AGENT_DM) 4 else 0,
-                    initialPrompt = plan.messageBody.orEmpty()
-                )
-            }
-
-            "SEND_MESSAGE" -> {
-                val body = plan.messageBody ?: return
-                val target = plan.messageTarget
-                    ?: plan.participants.takeIf { it.isNotEmpty() }?.joinToString(",")
-                    ?: "@all"
-                sendOperatorMessage(body, overrideTarget = target, resetContext = false)
-            }
-
             "RUN_DISCOVERY" -> runJarvisAutoDiscovery()
-            "PING_NODES" -> meshRepository.pingAllAgents()
+            "PING_NODES", "GATHER_AND_REPORT" -> meshRepository.pingAllAgents()
             "OPEN_TAILSCALE" -> meshRepository.tailscaleMonitor.openTailscaleOrVpnSettings()
-            "PAUSE_DM" -> cloudRepository.updateThreadRelay(threadId, 0, true)
-            "RESUME_DM" -> cloudRepository.updateThreadRelay(threadId, 4, false)
-            "ROLLBACK_BLUEPRINT" -> rollbackBlueprint()
-            "RESHAPE_APP" -> {
-                plan.blueprintPatch?.let { applyPatchAndSave(it, "Jarvis: ${it.themeName ?: "Live Reshape"}") }
-                plan.newRule?.let { saveRuleSpec(it) }
-                plan.newWidget?.let { spec ->
-                    cloudRepository.saveWidget(
-                        widgetId = "w_${UUID.randomUUID().toString().take(8)}",
-                        title = spec.title,
-                        widgetType = spec.widgetType,
-                        targetAgent = spec.targetAgent,
-                        commandText = spec.commandText,
-                        accentHex = spec.accentHex,
-                        orderIndex = widgetsFlow.value.size
-                    )
-                }
-            }
-            "ADD_RULE" -> plan.newRule?.let { saveRuleSpec(it) }
-            "ADD_WIDGET" -> plan.newWidget?.let { spec ->
-                cloudRepository.saveWidget(
-                    widgetId = "w_${UUID.randomUUID().toString().take(8)}",
-                    title = spec.title,
-                    widgetType = spec.widgetType,
-                    targetAgent = spec.targetAgent,
-                    commandText = spec.commandText,
-                    accentHex = spec.accentHex,
-                    orderIndex = widgetsFlow.value.size
-                )
-            }
-            "RELAY_BETWEEN_AGENTS" -> {
-                plan.relayTo?.takeIf { it.isNotBlank() }?.let { to ->
-                    val context = plan.relayContext ?: "Here is context:"
-                    val body = "[Jarvis relay] $context"
-                    meshRepository.sendChatMessage(
-                        rawBody = body,
-                        selectedTarget = to,
-                        threadId = threadId,
-                        contextMode = ThreadMode.MULTI_SELECT.name,
-                        senderOverride = "Jarvis"
-                    )
-                }
-            }
-            "GATHER_AND_REPORT" -> {
-                meshRepository.pingAllAgents()
-            }
-            "BROADCAST_TO_ALL" -> {
-                plan.broadcastBody?.takeIf { it.isNotBlank() }?.let { body ->
-                    meshRepository.sendChatMessage(
-                        rawBody = body,
-                        selectedTarget = "@all",
-                        threadId = threadId,
-                        contextMode = ThreadMode.ALL_HANDS.name,
-                        senderOverride = "Jarvis"
-                    )
-                }
-            }
-            "FOLLOW_UP_ON_AGENT" -> {
-                plan.followUpAgent?.takeIf { it.isNotBlank() }?.let { agent ->
-                    val prompt = plan.followUpPrompt ?: "Any update?"
-                    meshRepository.sendChatMessage(
-                        rawBody = prompt,
-                        selectedTarget = agent,
-                        threadId = threadId,
-                        contextMode = ThreadMode.AGENT_DM.name,
-                        senderOverride = "Jarvis"
-                    )
-                }
-            }
         }
     }
 
-    private suspend fun evaluateJarvisAutonomous(
-        operatorName: String,
-        tailscaleLink: TailscaleLinkState,
-        slots: List<AgentSlotEntity>,
-        runtimes: Map<Int, AgentRuntimeState>,
-        recentMessagesSummary: String,
-        blueprint: LiveBlueprintState,
-        triggeringSender: String,
-        triggeringBody: String,
-        triggeringThreadId: String
-    ) {
-        val result = jarvisOrchestrator.evaluateAutonomousOpportunity(
-            operatorName = operatorName,
-            tailscaleLink = tailscaleLink,
-            slots = slots,
-            runtimes = runtimes,
-            recentMessagesSummary = recentMessagesSummary,
-            blueprint = blueprint
-        )
-        result.onSuccess { plan ->
-            plan?.let { p ->
-                jarvisThinkingFlow.value = false
-                executeJarvisPlan(p, triggeringThreadId, speakResult = true)
+    private fun observeJarvisOpportunities() {
+        viewModelScope.launch {
+            meshRepository.settings.map { it.jarvisAutonomousMode }.distinctUntilChanged().collectLatest { enabled ->
+                if (!enabled) {
+                    jarvisObservations.tryReceive()
+                    return@collectLatest
+                }
+                for (observation in jarvisObservations) {
+                    val result = jarvisOrchestrator.evaluateAutonomousOpportunity(
+                        operatorName = meshRepository.settings.value.operatorName,
+                        tailscaleLink = meshRepository.tailscaleLink.value,
+                        slots = meshRepository.agentSlots.value,
+                        runtimes = meshRepository.runtimeStates.value,
+                        recentMessagesSummary = observation.text,
+                        blueprint = blueprintFlow.value
+                    )
+                    result.onSuccess { plan ->
+                        if (plan != null && meshRepository.settings.value.jarvisAutonomousMode) {
+                            executeJarvisPlan(plan, observation.threadId, speakResult = true, autonomous = true)
+                        }
+                    }.onFailure { error ->
+                        Log.w(TAG, "Autonomous Jarvis evaluation failed", error)
+                    }
+                }
             }
-        }.onFailure { err ->
-            Log.w(TAG, "Autonomous Jarvis evaluation failed", err)
         }
     }
 
     fun setJarvisAutonomousMode(enabled: Boolean) {
         meshRepository.updateSettings { it.copy(jarvisAutonomousMode = enabled) }
         val line = if (enabled) {
-            "Jarvis autonomous mode is on. I will watch the mesh and act when I see something worth your attention."
+            "Jarvis autonomous mode is on. I will monitor the mesh and flag actions for your review."
         } else {
             "Jarvis autonomous mode is off. I will only respond when you ask."
         }
@@ -942,6 +897,16 @@ class MeshViewModel(
     }
 
     fun saveRuleSpec(spec: RulePatchSpec, existingId: String? = null) {
+        val validationError = AutomationRulePolicy.validationError(
+            triggerType = spec.triggerType,
+            triggerFilter = spec.triggerFilter,
+            actionType = spec.actionType,
+            enabled = true
+        )
+        if (validationError != null) {
+            cloudErrorFlow.value = validationError
+            return
+        }
         viewModelScope.launch {
             cloudRepository.saveRule(
                 ruleId = existingId ?: "rule_${UUID.randomUUID().toString().take(8)}",
@@ -957,6 +922,17 @@ class MeshViewModel(
     }
 
     fun toggleRuleEnabled(rule: DynamicRuleCloud) {
+        val nextEnabled = !rule.enabled
+        val validationError = AutomationRulePolicy.validationError(
+            triggerType = rule.triggerType,
+            triggerFilter = rule.triggerFilter,
+            actionType = rule.actionType,
+            enabled = nextEnabled
+        )
+        if (validationError != null) {
+            cloudErrorFlow.value = "Cannot enable this legacy rule: $validationError"
+            return
+        }
         viewModelScope.launch {
             cloudRepository.saveRule(
                 ruleId = rule.id,
@@ -966,7 +942,7 @@ class MeshViewModel(
                 actionType = rule.actionType,
                 actionTarget = rule.actionTarget,
                 actionPayload = rule.actionPayload,
-                enabled = !rule.enabled
+                enabled = nextEnabled
             )
         }
     }
@@ -1098,9 +1074,9 @@ class MeshViewModel(
             ConnectionMode.CLIENT -> state.settings.hubHost.ifBlank { "<hub-tailscale-ip>" }
         }
         return if (windows) {
-            "irm http://$host:${state.settings.httpPort}/install.ps1 | iex"
+            "Invoke-WebRequest -Uri \"http://$host:${state.settings.httpPort}/install.ps1\" -OutFile .\\hermes-mesh-install.ps1"
         } else {
-            "curl -fsSL http://$host:${state.settings.httpPort}/install.sh | bash"
+            "curl -fsSL \"http://$host:${state.settings.httpPort}/install.sh\" -o hermes-mesh-install.sh"
         }
     }
 

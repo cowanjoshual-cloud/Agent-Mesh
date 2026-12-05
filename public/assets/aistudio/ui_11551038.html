@@ -51,10 +51,11 @@
 </head>
 <body>
   <header class="top">
-    <div class="brand"><b>HERMES</b> � room</div>
+    <div class="brand"><b>HERMES</b> ï¿½ room</div>
     <div class="sub" id="host">connecting.</div>
     <select id="to" aria-label="Send to"><option value="@room">Room</option></select>
-    <input id="name" placeholder="Your name" value="you" maxlength="24">
+    <input id="name" placeholder="Your name" value="you" maxlength="80">
+    <input id="credential" type="password" placeholder="DM credential" aria-label="DM credential" autocomplete="off" maxlength="256">
     <div class="actions">
       <button class="ghost" id="clear">Clear</button>
       <button id="focus">Join chat</button>
@@ -78,6 +79,7 @@
   const host = document.getElementById('host');
   const pres = document.getElementById('pres');
   const clear = document.getElementById('clear');
+  const credentialInput = document.getElementById("credential");
   const nameInput = document.getElementById('name');
   let ws = null;
   let myName = nameInput.value || 'you';
@@ -86,6 +88,9 @@
   const urls = [...new Set([`${protocol}//${location.hostname}:${config.port}/ws`, ...config.peers])];
   let nextHost = 0;
   let selectedRecipient = null;
+  let pending = null;
+  let retry = null;
+  let acknowledgmentTimer;
 
   const MSGS = [];
   const seenMessages = new Set();
@@ -105,6 +110,7 @@
       <div class="when">${new Date(ts*1000).toLocaleTimeString()}</div>
     `;
     log.appendChild(div);
+    if (log.children.length > 500) log.firstElementChild.remove();
     log.scrollTop = log.scrollHeight;
   }
 
@@ -116,6 +122,8 @@
     if (seenMessages.has(key)) return;
     seenMessages.add(key);
     MSGS.push(message);
+    if (MSGS.length > 500) MSGS.shift();
+    if (seenMessages.size > 2000) seenMessages.delete(seenMessages.values().next().value);
     log.querySelector('.empty')?.remove();
     const target = String(message.target || '');
     const addressedToMe = target.split(',').some(name =>
@@ -123,7 +131,7 @@
     );
     const isMe = message.sender === myName || addressedToMe;
     buildMsg(
-      String(message.sender) + (message.direct ? ' � DM' : ''),
+      String(message.sender) + (message.direct ? ' ï¿½ DM' : ''),
       Number(message.ts) || Math.floor(Date.now() / 1000),
       String(message.body),
       isMe
@@ -134,7 +142,7 @@
     pres.innerHTML = '';
     Object.values(presences).forEach(p => {
       const d = document.createElement('div');
-      d.innerHTML = `<span><b>${esc(p.name)}</b> � ${esc(p.host || 'local')}</span>`;
+      d.innerHTML = `<span><b>${esc(p.name)}</b> ï¿½ ${esc(p.host || 'local')}</span>`;
       pres.appendChild(d);
     });
   }
@@ -147,14 +155,14 @@
     const selected = selectedRecipient;
     toSel.replaceChildren(new Option('Room', '@room'));
     for (const [id, person] of Object.entries(presences)){
-      if (person.name !== myName || person.node !== config.node){
-        toSel.add(new Option(`DM ${person.name} � ${person.node}`, id));
+      if (person.dm && person.name.toLowerCase() !== myName.toLowerCase()){
+        toSel.add(new Option(`DM ${person.name} ï¿½ ${person.node}`, id));
       }
     }
     if (selected) {
       if (!presences[selected]) {
         const [node, name] = JSON.parse(selected);
-        toSel.add(new Option(`DM ${name} � ${node} (offline)`, selected));
+        toSel.add(new Option(`DM ${name} ï¿½ ${node} (offline)`, selected));
       }
       toSel.value = selected;
     }
@@ -163,8 +171,22 @@
 
   function sendPresence(){
     if (ws && ws.readyState === WebSocket.OPEN){
-      ws.send(JSON.stringify({type:'presence', name:myName, host:'browser'}));
+      ws.send(JSON.stringify({type:'presence', name:myName, credential:credentialInput.value.trim()}));
     }
+  }
+
+  function finishSend(accepted) {
+    if (!pending) return;
+    clearTimeout(acknowledgmentTimer);
+    if (accepted) {
+      input.value = '';
+      retry = null;
+    } else {
+      retry = pending;
+    }
+    pending = null;
+    input.readOnly = false;
+    send.disabled = ws?.readyState !== WebSocket.OPEN;
   }
 
   function connect(){
@@ -176,19 +198,22 @@
     socket.onopen = () => {
       clearTimeout(timeout);
       host.textContent = `Connected to ${new URL(url).host}`;
-      send.disabled = false;
+      send.disabled = Boolean(pending);
       sendPresence();
     };
     socket.onmessage = ({data}) => {
       let message;
       try { message = JSON.parse(data); } catch { return; }
-      if (message.type === 'presence') updatePresence(message);
+      if (message.type === 'accepted') {
+        if (pending?.id === message.client_id) finishSend(true);
+      } else if (message.type === 'presence') updatePresence(message);
       else if (message.type === 'history') message.messages.forEach(appendMessage);
       else if (message.type === 'delivery_error'){
+        if (pending?.id === message.client_id) finishSend(false);
         if (!input.value && message.draft && message.target && message.to_node) {
           selectedRecipient = JSON.stringify([message.to_node, message.target]);
           if (!Array.from(toSel.options).some(o => o.value === selectedRecipient)) {
-            toSel.add(new Option(`DM ${message.target} � ${message.to_node} (offline)`, selectedRecipient));
+            toSel.add(new Option(`DM ${message.target} ï¿½ ${message.to_node} (offline)`, selectedRecipient));
           }
           toSel.value = selectedRecipient;
         }
@@ -199,11 +224,12 @@
     socket.onclose = () => {
       clearTimeout(timeout);
       send.disabled = true;
+      finishSend(false);
       for (const key of Object.keys(presences)) delete presences[key];
       toSel.replaceChildren(new Option('Room', '@room'));
       if (selectedRecipient) {
         const [node, name] = JSON.parse(selectedRecipient);
-        toSel.add(new Option(`DM ${name} � ${node} (offline)`, selectedRecipient));
+        toSel.add(new Option(`DM ${name} ï¿½ ${node} (offline)`, selectedRecipient));
         toSel.value = selectedRecipient;
       }
       renderPresence(presences);
@@ -213,16 +239,30 @@
 
   function sendMsg(){
     const body = input.value.trim();
-    if (!body || !ws || ws.readyState !== WebSocket.OPEN) return;
+    if (!body || pending || !ws || ws.readyState !== WebSocket.OPEN) return;
+    if ([...body].length > 8192) {
+      host.textContent = 'Use 8,192 characters or fewer.';
+      return;
+    }
     const person = presences[selectedRecipient];
     if (selectedRecipient && !person) {
       host.textContent = 'The DM recipient is offline.';
       return;
     }
+    const recipient = selectedRecipient;
+    const id = retry?.body === body && retry.recipient === recipient
+      ? retry.id
+      : Array.from(crypto.getRandomValues(new Uint32Array(4)), value => value.toString(16)).join('-');
+    pending = {id, body, recipient};
+    input.readOnly = true;
+    acknowledgmentTimer = setTimeout(() => {
+      finishSend(false);
+      host.textContent = 'Delivery unconfirmed. Your draft is ready to retry.';
+    }, 12000);
     ws.send(JSON.stringify(person
-      ? {type:'chat', target:person.name, to_node:person.node, direct:true, body}
-      : {type:'chat', target:'@all', body}));
-    input.value = '';
+      ? {id, type:'chat', target:person.name, to_node:person.node, direct:true, body}
+      : {id, type:'chat', target:'@all', body}));
+    send.disabled = true;
     input.focus();
   }
 
@@ -237,6 +277,7 @@
   });
 
   send.disabled = true;
+  credentialInput.addEventListener('change', sendPresence);
   connect();
 })();
 </script>
