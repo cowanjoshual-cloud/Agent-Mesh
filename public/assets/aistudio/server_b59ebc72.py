@@ -26,6 +26,7 @@ from websockets.exceptions import ConnectionClosed
 LOG = logging.getLogger("hermes-mesh")
 ASSETS = Path(__file__).resolve().parent
 HISTORY_LIMIT = 200
+HISTORY_PAGE_BYTES = 512_000
 MESSAGE_LIMIT = 8000
 SYNC_PAGE = 16
 MAX_HANDOFFS = 6
@@ -35,9 +36,10 @@ GROUP_TARGETS = {"@all", "@room", "@agents"}
 
 class History:
     def __init__(self, path):
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.db = None
         self.messages = deque(maxlen=HISTORY_LIMIT)
+        self.peer_cursors = {}
         self.room_id = uuid4().hex
         self.last_sequence = 0
         if path:
@@ -88,15 +90,91 @@ class History:
                 else:
                     self.messages.append(message)
 
-    def events_after(self, sequence):
+    def events_after(self, sequence, limit=SYNC_PAGE):
         with self.lock:
             if self.db is None:
-                return [m for m in self.messages if m["sequence"] > sequence][:SYNC_PAGE]
+                return [m for m in self.messages if m["sequence"] > sequence][:limit]
             rows = self.db.execute(
                 "SELECT rowid, payload FROM messages WHERE rowid > ? ORDER BY rowid LIMIT ?",
-                (sequence, SYNC_PAGE),
+                (sequence, limit),
             )
             return [{**json.loads(payload), "sequence": rowid} for rowid, payload in rows]
+
+    def peer_page(self, peer, after, epoch, limit=200):
+        """Page durable events for a peer's catch-up sync (issue #4 piece P2).
+
+        Mirrors the peer_page contract of mesh_peer.Journal so peer sync has
+        one message plane: messages are paged by local sequence, capped by
+        HISTORY_PAGE_BYTES, and the response carries the peer's epoch (this
+        room's id) plus gap detection. A peer whose epoch differs from ours,
+        or whose cursor is ahead of our last sequence, is resynchronised from
+        the start with gap=True (and a warning log); a cursor below the
+        oldest retained row is likewise a retention gap.
+        """
+        with self.lock:
+            mismatch = bool(epoch and epoch != self.room_id)
+            ahead = after > self.last_sequence
+            reset = mismatch or ahead
+            if reset:
+                LOG.warning("peer %s catch-up reset: %s", peer,
+                            "room epoch mismatch" if mismatch
+                            else f"cursor {after} ahead of sequence {self.last_sequence}")
+                after = 0
+            floor = None
+            if self.db is not None:
+                floor = self.db.execute("SELECT MIN(rowid) FROM messages").fetchone()[0]
+            gap = reset or (floor is not None and after < floor - 1)
+            rows = self.events_after(after, limit=limit + 1)
+            messages = []
+            byte_count = 0
+            cursor = after
+            for message in rows[:limit]:
+                size = len(json.dumps(message, ensure_ascii=False).encode())
+                if messages and byte_count + size > HISTORY_PAGE_BYTES:
+                    break
+                messages.append(message)
+                byte_count += size
+                cursor = message["sequence"]
+            return {"messages": messages, "cursor": cursor, "epoch": self.room_id,
+                    "more": len(messages) < len(rows),
+                    "remaining": max(0, self.last_sequence - cursor), "gap": gap}
+
+    def get_peer_cursor(self, peer):
+        if self.db is None:
+            return self.peer_cursors.get(peer)
+        row = self.db.execute(
+            "SELECT value FROM room_metadata WHERE key = ?", (f"peer:{peer}",),
+        ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def set_peer_cursor(self, peer, cursor, epoch):
+        if self.db is None:
+            self.peer_cursors[peer] = [cursor, epoch]
+            return
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO room_metadata VALUES (?, ?)",
+                (f"peer:{peer}", json.dumps([cursor, epoch])),
+            )
+
+    def apply_peer_page(self, events, peer, cursor, epoch):
+        """Store a peer page locally and persist that peer's cursor.
+
+        History.save is idempotent by message id, so re-delivered events are
+        skipped (Journal.seen semantics) and the local sequence numbering
+        stays dense; incoming peer sequences are stripped so every stored
+        event carries a local sequence. Returns the events newly stored.
+        """
+        with self.lock:
+            added = []
+            for event in events:
+                local = {key: value for key, value in event.items() if key != "sequence"}
+                if self.find(local["id"]) is not None:
+                    continue
+                self.save(local)
+                added.append(local)
+            self.set_peer_cursor(peer, cursor, epoch)
+            return added
 
     def find(self, message_id):
         if self.db is not None:

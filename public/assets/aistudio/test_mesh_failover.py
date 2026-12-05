@@ -210,5 +210,103 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(25, len(first["messages"]) + len(second["messages"]))
 
 
+class HistoryPeerTests(unittest.TestCase):
+    """Issue #4 piece P2: the JournalTests scenarios re-pointed at History.
+
+    History is the one message plane; these pin its peer-sync primitives
+    (peer_page / get_peer_cursor / set_peer_cursor / apply_peer_page) so P3
+    can wire Room federation over them without a second store.
+    """
+
+    def test_peer_page_cursors_and_gap_detection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            history = server.History(Path(directory) / "history.sqlite")
+            self.addCleanup(history.close)
+            self.assertEqual([], history.peer_page("peer-a", 0, "")["messages"])
+            for index in range(30):
+                history.save({"id": str(index), "body": str(index)})
+            first = history.peer_page("peer-a", 0, "", limit=12)
+            self.assertFalse(first["gap"])
+            self.assertTrue(first["more"])
+            self.assertEqual([str(index) for index in range(12)],
+                             [event["id"] for event in first["messages"]])
+            self.assertEqual(12, first["cursor"])
+            self.assertEqual(18, first["remaining"])
+            second = history.peer_page("peer-a", first["cursor"], first["epoch"], limit=12)
+            self.assertFalse(second["gap"])
+            self.assertTrue(second["more"])
+            third = history.peer_page("peer-a", second["cursor"], second["epoch"], limit=12)
+            self.assertFalse(third["gap"])
+            self.assertFalse(third["more"])
+            self.assertEqual(0, third["remaining"])
+            self.assertEqual([str(index) for index in range(24, 30)],
+                             [event["id"] for event in third["messages"]])
+            # A peer on a different room epoch is resynchronised from the start.
+            elsewhere = history.peer_page("peer-a", third["cursor"], "previous-room", limit=12)
+            self.assertTrue(elsewhere["gap"])
+            self.assertEqual([str(index) for index in range(12)],
+                             [event["id"] for event in elsewhere["messages"]])
+            # A cursor ahead of our last sequence is a reset with a warning.
+            with self.assertLogs("hermes-mesh", level="WARNING") as logs:
+                ahead = history.peer_page("peer-a", 999, history.room_id, limit=12)
+            self.assertTrue(ahead["gap"])
+            self.assertTrue(any("peer-a" in line for line in logs.output))
+            # Applying a page to another room stores it once, idempotently.
+            with tempfile.TemporaryDirectory() as other:
+                receiver = server.History(Path(other) / "receiver.sqlite")
+                self.addCleanup(receiver.close)
+                added = receiver.apply_peer_page(third["messages"], "source", third["cursor"], third["epoch"])
+                self.assertEqual([str(index) for index in range(24, 30)], [event["id"] for event in added])
+                self.assertEqual([], receiver.apply_peer_page(third["messages"], "source", third["cursor"],
+                                                              third["epoch"]))
+                self.assertEqual(6, len(receiver.snapshot()))
+                self.assertEqual([third["cursor"], third["epoch"]], receiver.get_peer_cursor("source"))
+            self.assertEqual(30, len(history.snapshot()))
+
+    def test_peer_cursor_persists_across_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = server.History(Path(directory) / "source.sqlite")
+            receiver_path = Path(directory) / "receiver.sqlite"
+            receiver = server.History(receiver_path)
+            try:
+                for index in range(4):
+                    source.save({"id": str(index), "body": str(index)})
+                page = source.peer_page("receiver", 0, "", limit=2)
+                self.assertEqual(2, page["remaining"])
+                receiver.apply_peer_page(page["messages"], "source", page["cursor"], page["epoch"])
+                # A local write between syncs must not collide with peer sequences.
+                receiver.save({"id": "local", "body": "only here"})
+                receiver.close()
+                receiver = server.History(receiver_path)
+                cursor, epoch = receiver.get_peer_cursor("source")
+                remaining = source.peer_page("receiver", cursor, epoch, limit=2)
+                self.assertEqual(["2", "3"], [event["id"] for event in remaining["messages"]])
+                self.assertFalse(remaining["gap"])
+                self.assertEqual(0, remaining["remaining"])
+                added = receiver.apply_peer_page(remaining["messages"], "source",
+                                                 remaining["cursor"], remaining["epoch"])
+                self.assertEqual(["2", "3"], [event["id"] for event in added])
+                # Peer sequences were stripped: local numbering stays dense and unique.
+                self.assertEqual({"0": 1, "1": 2, "local": 3, "2": 4, "3": 5},
+                                 {message["id"]: message["sequence"] for message in receiver.snapshot()})
+            finally:
+                receiver.close()
+                source.close()
+
+    def test_large_unicode_pages_make_forward_progress(self):
+        history = server.History(None)
+        self.addCleanup(history.close)
+        body = chr(0x1F63A) * 8192
+        for index in range(25):
+            history.save({"id": str(index), "body": body})
+        first = history.peer_page("peer", 0, "", limit=200)
+        self.assertTrue(first["more"])
+        self.assertGreater(len(first["messages"]), 0)
+        self.assertLess(len(json.dumps(first, ensure_ascii=False).encode()), 530_000)
+        second = history.peer_page("peer", first["cursor"], first["epoch"], limit=200)
+        self.assertFalse(second["more"])
+        self.assertEqual(25, len(first["messages"]) + len(second["messages"]))
+
+
 if __name__ == "__main__":
     unittest.main()
