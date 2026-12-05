@@ -38,8 +38,6 @@ class PhoneHubServer(
     private var httpJob: Job? = null
     private val authorizedClients = ConcurrentHashMap.newKeySet<WebSocket>()
     private val namedClients = ConcurrentHashMap<String, WebSocket>()
-    @Volatile
-    private var activeAuthToken: String = ""
 
     fun start(httpPort: Int, wsPort: Int, tailscaleIp: String?, authToken: String = "") {
         stop()
@@ -57,10 +55,9 @@ class PhoneHubServer(
             onStatusChanged(TransportStatus.ERROR, "Set a Phone Hub access token of at least 32 characters.")
             return
         }
-        activeAuthToken = token
 
         try {
-            val server = InternalWsServer(InetSocketAddress(bindLabel, wsPort)).apply {
+            val server = InternalWsServer(InetSocketAddress(bindLabel, wsPort), token).apply {
                 isReuseAddr = true
                 connectionLostTimeout = 25
             }
@@ -68,7 +65,7 @@ class PhoneHubServer(
             wsServer = server
 
             httpJob = scope.launch(Dispatchers.IO) {
-                runHttpServer(httpPort, wsPort, bindLabel, bindLabel)
+                runHttpServer(httpPort, wsPort, bindLabel, token)
             }
             onStatusChanged(TransportStatus.HOSTING, "Phone Hub · $bindLabel:$wsPort")
         } catch (t: Throwable) {
@@ -108,7 +105,6 @@ class PhoneHubServer(
     fun stop() {
         authorizedClients.clear()
         namedClients.clear()
-        activeAuthToken = ""
         runCatching { httpJob?.cancel() }
         httpJob = null
         runCatching { httpServerSocket?.close() }
@@ -118,7 +114,7 @@ class PhoneHubServer(
         onClientCountChanged(0)
     }
 
-    private suspend fun runHttpServer(httpPort: Int, wsPort: Int, displayIp: String, bindIp: String) {
+    private suspend fun runHttpServer(httpPort: Int, wsPort: Int, bindIp: String, token: String) {
         val server = try {
             ServerSocket().apply {
                 reuseAddress = true
@@ -136,7 +132,7 @@ class PhoneHubServer(
             while (scope.isActive && !server.isClosed) {
                 val client = runCatching { server.accept() }.getOrNull() ?: break
                 scope.launch(Dispatchers.IO) {
-                    runCatching { handleHttpConnection(client, httpPort, wsPort, displayIp) }
+                    runCatching { handleHttpConnection(client, httpPort, wsPort, bindIp, token) }
                 }
             }
         } catch (_: Throwable) {
@@ -148,7 +144,8 @@ class PhoneHubServer(
         socket: Socket,
         httpPort: Int,
         wsPort: Int,
-        displayIp: String
+        displayIp: String,
+        token: String
     ) {
         socket.use { sock ->
             sock.soTimeout = 4000
@@ -169,8 +166,7 @@ class PhoneHubServer(
             }
 
             val out = sock.getOutputStream()
-            val expectedToken = activeAuthToken
-            if (path in setOf("/api/messages", "/") && !tokenMatches(expectedToken, headerToken)) {
+            if (path in setOf("/api/messages", "/") && !tokenMatches(token, headerToken)) {
                 writeHttp(out, 401, "Unauthorized", "text/plain; charset=utf-8", "unauthorized")
                 return
             }
@@ -240,11 +236,10 @@ class PhoneHubServer(
             expected.toByteArray(Charsets.UTF_8), provided.toByteArray(Charsets.UTF_8)
         )
 
-    private inner class InternalWsServer(address: InetSocketAddress) : WebSocketServer(address) {
+    private inner class InternalWsServer(address: InetSocketAddress, private val token: String) : WebSocketServer(address) {
         override fun onOpen(conn: WebSocket, handshake: ClientHandshake) {
-            val expectedToken = activeAuthToken
             val authHeader = handshake.getFieldValue("Authorization").trim()
-            if (!tokenMatches(expectedToken, authHeader.takeIf { it.startsWith("Bearer ") }?.substring(7))) {
+            if (handshake.resourceDescriptor != "/ws" || !tokenMatches(token, authHeader.takeIf { it.startsWith("Bearer ") }?.substring(7))) {
                 conn.close(1008, "Unauthorized")
                 return
             }
