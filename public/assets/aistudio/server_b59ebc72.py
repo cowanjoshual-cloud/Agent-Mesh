@@ -8,6 +8,7 @@ import hmac
 import json
 import logging
 import os
+import random
 import re
 import shutil
 import sqlite3
@@ -17,11 +18,13 @@ from collections import Counter, deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
+
+from mesh_peer import authorized_peer, mesh_config, request_peer
 
 LOG = logging.getLogger("hermes-mesh")
 ASSETS = Path(__file__).resolve().parent
@@ -34,6 +37,21 @@ SYNTHESIS_GRACE = 18
 GROUP_TARGETS = {"@all", "@room", "@agents"}
 
 
+def peer_message(message):
+    """Shape gate for events and direct messages crossing node boundaries.
+
+    Issue #4 piece P3: the whole transcript replicates between federated
+    rooms — this runtime has no private channel (every stored message is
+    already visible to local clients), so the gate bounds fields, mirroring
+    mesh_peer.public_event's limits, instead of filtering by target/type.
+    """
+    return (isinstance(message, dict)
+            and isinstance(message.get("id"), str) and 0 < len(message["id"]) <= 160
+            and isinstance(message.get("sender"), str) and 0 < len(message["sender"]) <= 80
+            and isinstance(message.get("body"), str) and 0 < len(message["body"]) <= 8192
+            and type(message.get("ts")) is int and 0 < message["ts"] <= time.time() + 300)
+
+
 class History:
     def __init__(self, path):
         self.lock = threading.RLock()
@@ -44,7 +62,9 @@ class History:
         self.last_sequence = 0
         if path:
             path.parent.mkdir(parents=True, exist_ok=True)
-            self.db = sqlite3.connect(path)
+            # Federated rooms are read from HTTP handler threads as well as the
+            # event loop; every database access below is serialised by self.lock.
+            self.db = sqlite3.connect(path, check_same_thread=False)
             with self.db:
                 self.db.execute("CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
                 self.db.execute("CREATE TABLE IF NOT EXISTS room_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
@@ -140,22 +160,24 @@ class History:
                     "remaining": max(0, self.last_sequence - cursor), "gap": gap}
 
     def get_peer_cursor(self, peer):
-        if self.db is None:
-            return self.peer_cursors.get(peer)
-        row = self.db.execute(
-            "SELECT value FROM room_metadata WHERE key = ?", (f"peer:{peer}",),
-        ).fetchone()
-        return json.loads(row[0]) if row else None
+        with self.lock:
+            if self.db is None:
+                return self.peer_cursors.get(peer)
+            row = self.db.execute(
+                "SELECT value FROM room_metadata WHERE key = ?", (f"peer:{peer}",),
+            ).fetchone()
+            return json.loads(row[0]) if row else None
 
     def set_peer_cursor(self, peer, cursor, epoch):
-        if self.db is None:
-            self.peer_cursors[peer] = [cursor, epoch]
-            return
-        with self.db:
-            self.db.execute(
-                "INSERT OR REPLACE INTO room_metadata VALUES (?, ?)",
-                (f"peer:{peer}", json.dumps([cursor, epoch])),
-            )
+        with self.lock:
+            if self.db is None:
+                self.peer_cursors[peer] = [cursor, epoch]
+                return
+            with self.db:
+                self.db.execute(
+                    "INSERT OR REPLACE INTO room_metadata VALUES (?, ?)",
+                    (f"peer:{peer}", json.dumps([cursor, epoch])),
+                )
 
     def apply_peer_page(self, events, peer, cursor, epoch):
         """Store a peer page locally and persist that peer's cursor.
@@ -177,22 +199,24 @@ class History:
             return added
 
     def find(self, message_id):
-        if self.db is not None:
-            result = self.db.execute("SELECT rowid, payload FROM messages WHERE id = ?", (message_id,)).fetchone()
-            return {**json.loads(result[1]), "sequence": result[0]} if result else None
-        return next((m for m in self.snapshot() if m["id"] == message_id), None)
+        with self.lock:
+            if self.db is not None:
+                result = self.db.execute("SELECT rowid, payload FROM messages WHERE id = ?", (message_id,)).fetchone()
+                return {**json.loads(result[1]), "sequence": result[0]} if result else None
+            return next((m for m in self.snapshot() if m["id"] == message_id), None)
 
     def direct_reply(self, message_id, sender):
-        if self.db is not None:
-            result = self.db.execute(
-                "SELECT payload FROM messages WHERE json_extract(payload, '$.reply_to') = ? "
-                "AND json_extract(payload, '$.sender') = ? AND json_extract(payload, '$.type') = 'reply' "
-                "ORDER BY rowid LIMIT 1",
-                (message_id, sender),
-            ).fetchone()
-            return json.loads(result[0]) if result else None
-        return next((m for m in self.snapshot() if m.get("reply_to") == message_id
-                     and m["sender"] == sender and m.get("type") == "reply"), None)
+        with self.lock:
+            if self.db is not None:
+                result = self.db.execute(
+                    "SELECT payload FROM messages WHERE json_extract(payload, '$.reply_to') = ? "
+                    "AND json_extract(payload, '$.sender') = ? AND json_extract(payload, '$.type') = 'reply' "
+                    "ORDER BY rowid LIMIT 1",
+                    (message_id, sender),
+                ).fetchone()
+                return json.loads(result[0]) if result else None
+            return next((m for m in self.snapshot() if m.get("reply_to") == message_id
+                         and m["sender"] == sender and m.get("type") == "reply"), None)
 
     def with_delivery(self, message_id, agent, status):
         message = self.find(message_id)
@@ -229,10 +253,15 @@ class Exchange:
 
 
 class Room:
-    def __init__(self, history, names, agent_hashes=None):
+    def __init__(self, history, names, agent_hashes=None, node="local", peers=None, identities=None):
         self.history = history
         self.names = names
         self.agent_hashes = agent_hashes or {}
+        self.node = node
+        self.peers = peers or {}
+        self.identities = identities or {}
+        self.remote_presence = {}
+        self.direct_receipts = {}
         self.browsers = set()
         self.agents = {}
         self.session_bridges = set()
@@ -245,6 +274,116 @@ class Room:
             {"name": name, "online": name in self.agents}
             for name in dict.fromkeys([*self.names, *self.agents])
         ]
+
+    def presence_snapshot(self):
+        """Agent presence advertised to peers over /mesh/room (issue #4 P3)."""
+        return [
+            {"name": name, "host": self.node, "node": self.node,
+             "online": name in self.agents, "dm": name in self.agents}
+            for name in dict.fromkeys([*self.names, *self.agents])
+        ]
+
+    def remote_host_for(self, target, requested=None):
+        """Peer node name hosting `target`, or None (issue #4 P3 to_node routing)."""
+        cf = target.casefold()
+        hosts = [peer for peer, entries in self.remote_presence.items()
+                 if any(entry.get("name", "").casefold() == cf and entry.get("online") and entry.get("dm")
+                        for entry in entries.values())]
+        if isinstance(requested, str) and requested in hosts:
+            return requested
+        return hosts[0] if len(hosts) == 1 else None
+
+    async def forward_direct(self, node, message):
+        """Hand a direct message to the peer node hosting its target."""
+        peer = self.peers.get(node)
+        if peer is None:
+            return False
+        event = {**message, "direct": True, "from_node": self.node, "to_node": node}
+        try:
+            result = await asyncio.to_thread(request_peer, peer, "/mesh/direct", event)
+            return result.get("delivered") is True
+        except (OSError, ValueError, TypeError, AttributeError):
+            return False
+
+    async def deliver_direct(self, source, message):
+        """Accept a peer-forwarded direct message for a local agent (issue #4 P3).
+
+        Credential/identity gating of participants is piece P4; P3 relies on
+        the per-peer bearer token that authorized the /mesh/direct call.
+        Redeliveries of the same (sender, id) within 600s resolve to the
+        first outcome instead of re-dispatching the job.
+        """
+        if not peer_message(message):
+            return False
+        receipt = (message["sender"].casefold(), message["id"])
+        now = time.monotonic()
+        self.direct_receipts = {key: record for key, record in self.direct_receipts.items()
+                                if now - record[0] < 600}
+        if receipt in self.direct_receipts:
+            return await asyncio.shield(self.direct_receipts[receipt][1])
+        delivery = asyncio.create_task(self._deliver_direct(source, message))
+        self.direct_receipts[receipt] = (now, delivery)
+        delivered = await asyncio.shield(delivery)
+        if not delivered:
+            self.direct_receipts.pop(receipt, None)
+        return delivered
+
+    async def _deliver_direct(self, source, message):
+        target = message["target"].strip().lstrip("@")
+        resolved = next((name for name in (*self.names, *self.agents)
+                         if name.casefold() == target.casefold()), None)
+        if resolved is None:
+            return False
+        async with self.turn_lock:
+            event = {**message, "target": resolved, "delivery": {}, "direct": True,
+                     "from_node": source, "to_node": self.node}
+            event.pop("sequence", None)
+            bridges = self.start_jobs(event, [resolved], Exchange(event), mode="direct")
+            self.history.save(event)
+            await self.publish_message(event)
+            await self.dispatch(event, bridges)
+            return bool(bridges)
+
+    async def sync_peer(self, name, peer):
+        """Catch one peer room up over the shared transcript (issue #4 P3).
+
+        Pages History.peer_page through the peer's /mesh/room endpoint and
+        stores new events with History.apply_peer_page, so sync is idempotent
+        by message id and resumes from the persisted per-peer cursor.
+        """
+        state = self.history.get_peer_cursor(name)
+        cursor, epoch = state if state else (0, "")
+        try:
+            # Bound work per round so a busy peer cannot monopolize synchronization.
+            for _ in range(5):
+                query = urlencode({"after": cursor, "epoch": epoch})
+                snapshot = await asyncio.to_thread(request_peer, peer, "/mesh/room?" + query)
+                presence = {entry["name"]: {**entry, "node": name}
+                            for entry in snapshot.get("presence", [])
+                            if isinstance(entry.get("name"), str)}
+                if snapshot.get("gap"):
+                    LOG.warning("History gap or room reset while syncing peer %s", name)
+                events = [event for event in snapshot.get("messages", []) if peer_message(event)]
+                added = self.history.apply_peer_page(
+                    events, name, snapshot.get("cursor", cursor), snapshot.get("epoch", epoch),
+                )
+                cursor, epoch = snapshot.get("cursor", cursor), snapshot.get("epoch", epoch)
+                for event in added:
+                    await self.publish_message(event)
+                if not snapshot.get("more"):
+                    break
+            else:
+                LOG.info("History catch-up for %s will continue in the next sync round", name)
+            LOG.debug("Peer %s cursor %s; events behind %s; visible participants %s",
+                      name, cursor, snapshot.get("remaining", "unknown"), len(presence))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            presence = {}
+        self.remote_presence[name] = presence
+
+    async def sync(self):
+        while True:
+            await asyncio.gather(*(self.sync_peer(name, peer) for name, peer in self.peers.items()))
+            await asyncio.sleep(random.uniform(1.8, 2.2))
 
     @staticmethod
     async def send(client, message):
@@ -348,6 +487,23 @@ class Room:
             "id": uuid4().hex, "sender": sender.strip()[:24], "target": target[:192],
             "body": body, "ts": int(time.time()), "delivery": {},
         }
+        # Issue #4 P3: hand single-target DMs to the peer node hosting the
+        # target when no local agent does; the peer stores, dispatches, and
+        # its reply replicates back through the shared transcript.
+        if not is_group and not mentions and self.peers:
+            remote_target = target.strip().lstrip("@")[:64]
+            locally_hosted = any(
+                name.casefold() == remote_target.casefold()
+                for name in (*self.names, *self.agents)
+            )
+            node = None if locally_hosted else self.remote_host_for(remote_target, data.get("to_node"))
+            if node is not None:
+                delivered = await self.forward_direct(node, message)
+                message["delivery"][remote_target] = "waiting" if delivered else "offline"
+                message["forwarded_to"] = node
+                self.history.save(message)
+                await self.publish_message(message)
+                return
         exchange = Exchange(message, tuple(recipients) if is_group else ())
         bridges = self.start_jobs(message, recipients, exchange, mode="consult" if is_group else "direct")
         self.history.save(message)
@@ -645,11 +801,12 @@ class Room:
 
 
 class Web:
-    def __init__(self, history, ui, ws_port):
+    def __init__(self, history, ui, ws_port, room=None):
         self.history = history
+        self.room = room
         self.ui = ui.replace(b"__HERMES_WS_PORT__", str(ws_port or "").encode("ascii"))
 
-    def response(self, path):
+    def response(self, path, query=None, headers=None):
         if path == "/":
             return HTTPStatus.OK, "text/html; charset=utf-8", self.ui
         if path == "/api/messages":
@@ -658,14 +815,85 @@ class Web:
             return HTTPStatus.OK, "application/json", body
         if path == "/health":
             return HTTPStatus.OK, "text/plain; charset=utf-8", b"ok\n"
+        if path == "/mesh/room":
+            return self.mesh_room(query, headers)
         return HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"Not found\n"
+
+    def mesh_room(self, query, headers):
+        """GET /mesh/room — peer catch-up page + presence (issue #4 P3).
+
+        Bearer-token authorized against this room's peer config; pages are
+        served by History.peer_page so peers resume from persisted cursors
+        and detect epoch resets / retention gaps.
+        """
+        room = self.room
+        if room is None or not room.peers:
+            return HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"Not found\n"
+        source = authorized_peer(room.peers, (headers or {}).get("Authorization", ""))
+        if source is None:
+            return (HTTPStatus.UNAUTHORIZED, "application/json",
+                    json.dumps({"error": "unauthorized"}).encode("utf-8"))
+        query = query or {}
+        try:
+            after = int(query.get("after", ["0"])[0])
+            if not 0 <= after <= 2**63 - 1:
+                raise ValueError
+        except (ValueError, IndexError):
+            return (HTTPStatus.BAD_REQUEST, "application/json",
+                    json.dumps({"error": "invalid cursor"}).encode("utf-8"))
+        epoch = query.get("epoch", [""])[0]
+        page = room.history.peer_page(source, after, epoch)
+        page = {**page, "presence": room.presence_snapshot(), "node": room.node}
+        return HTTPStatus.OK, "application/json", json.dumps(page, ensure_ascii=False).encode("utf-8")
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        status, content_type, body = self.server.web.response(urlsplit(self.path).path)
+        url = urlsplit(self.path)
+        status, content_type, body = self.server.web.response(
+            url.path, query=parse_qs(url.query), headers=self.headers,
+        )
         self.send_response(status)
         for key, value in response_headers(content_type, body).items():
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        url = urlsplit(self.path)
+        room = getattr(self.server, "room", None)
+        if url.path != "/mesh/direct" or room is None or not room.peers:
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        source = authorized_peer(room.peers, self.headers.get("Authorization", ""))
+        if source is None:
+            self.send_error(HTTPStatus.UNAUTHORIZED)
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 65536:
+                self.send_error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                return
+            message = json.loads(self.rfile.read(size))
+            if not isinstance(message, dict):
+                raise ValueError
+        except (ValueError, OSError):
+            self.send_error(HTTPStatus.BAD_REQUEST)
+            return
+        loop = getattr(self.server, "mesh_loop", None)
+        if loop is None:
+            self.send_error(HTTPStatus.SERVICE_UNAVAILABLE)
+            return
+        try:
+            result = asyncio.run_coroutine_threadsafe(
+                room.deliver_direct(source, message), loop,
+            ).result(5)
+        except (TimeoutError, OSError):
+            self.send_error(HTTPStatus.GATEWAY_TIMEOUT)
+            return
+        body = json.dumps({"delivered": bool(result)}).encode("utf-8")
+        self.send_response(HTTPStatus.OK)
+        for key, value in response_headers("application/json", body).items():
             self.send_header(key, value)
         self.end_headers()
         self.wfile.write(body)
@@ -725,11 +953,16 @@ def handshake(host, port, web=None, proxy_origin=None, tailscale_user=None):
         if tailscale_user and request.headers.get_all("Tailscale-User-Login") != [tailscale_user]:
             return connection.respond(HTTPStatus.FORBIDDEN, "This room is private\n")
 
-        path = urlsplit(request.path).path
+        url = urlsplit(request.path)
+        path = url.path
         if path not in {"/ws", "/ws/android", "/ws/agent", "/"} or not request.headers.get("Upgrade"):
             if web is None:
                 return connection.respond(HTTPStatus.NOT_FOUND, "WebSocket endpoint: /ws\n")
-            status, content_type, body = web.response(path)
+            # Peer federation (issue #4 P3): /mesh/room must see the query
+            # string and the bearer token even when served behind the proxy.
+            status, content_type, body = web.response(
+                path, query=parse_qs(url.query), headers=request.headers,
+            )
             response = connection.respond(status, "")
             response.body = body
             for key, value in response_headers(content_type, body).items():
@@ -758,18 +991,28 @@ def handshake(host, port, web=None, proxy_origin=None, tailscale_user=None):
 
 
 async def run(args, ui, history):
-    room = Room(history, args.agent, args.agent_hashes)
+    node, peers, identities = ("local", {}, {})
+    if args.mesh_config:
+        node, peers, identities = mesh_config(args.mesh_config)
+    if peers and args.host in ("0.0.0.0", "::"):
+        raise ValueError("Bind a federated room to the machine's Tailscale IP")
+    room = Room(history, args.agent, args.agent_hashes, node=node, peers=peers, identities=identities)
     proxy_mode = args.proxy_origin is not None
     ws_port = args.port if proxy_mode else (args.ws_port or args.port + 1)
-    web = Web(history, ui, None if proxy_mode else ws_port)
+    web = Web(history, ui, None if proxy_mode else ws_port, room=room)
     process_request = handshake(
         args.host, args.port, web if proxy_mode else None, args.proxy_origin, args.tailscale_user,
     )
     async with serve(room.connect, args.host, ws_port, process_request=process_request, max_size=128_000):
         if proxy_mode:
             LOG.info("room on %s:%d behind %s", args.host, args.port, args.proxy_origin)
+            sync_task = asyncio.create_task(room.sync()) if peers else None
             if args.android_apk is None:
-                await asyncio.get_running_loop().create_future()
+                try:
+                    await asyncio.get_running_loop().create_future()
+                finally:
+                    if sync_task is not None:
+                        sync_task.cancel()
             else:
                 with ThreadingHTTPServer(("127.0.0.1", args.android_download_port), DownloadHandler) as downloads:
                     downloads.owner = args.tailscale_user
@@ -782,15 +1025,23 @@ async def run(args, ui, history):
                     finally:
                         downloads.shutdown()
                         worker.join()
+                        if sync_task is not None:
+                            sync_task.cancel()
             return
         with ThreadingHTTPServer((args.host, args.port), Handler) as httpd:
             httpd.web = web
+            httpd.room = room
+            httpd.mesh_loop = asyncio.get_running_loop()
             worker = threading.Thread(target=httpd.serve_forever, daemon=True)
             worker.start()
-            LOG.info("room on %s (HTTP %d, WebSocket %d)", args.host, args.port, ws_port)
+            sync_task = asyncio.create_task(room.sync()) if peers else None
+            LOG.info("room on %s (HTTP %d, WebSocket %d)%s", args.host, args.port, ws_port,
+                     f" federated with {', '.join(sorted(peers))}" if peers else "")
             try:
                 await asyncio.get_running_loop().create_future()
             finally:
+                if sync_task is not None:
+                    sync_task.cancel()
                 httpd.shutdown()
                 worker.join()
 
@@ -801,6 +1052,7 @@ def main():
     parser.add_argument("--ws-port", type=int, help="WebSocket port (standalone default: --port + 1)")
     parser.add_argument("--host", default=os.environ.get("HERMES_CHAT_HOST", "127.0.0.1"))
     parser.add_argument("--history", type=Path, help="Archive room messages in this SQLite file")
+    parser.add_argument("--mesh-config", help="Peer federation config JSON (node/peers/participants); enables sync + /mesh endpoints")
     parser.add_argument("--agent", action="append", default=[], help="Known bridge name. Repeat per agent.")
     parser.add_argument("--proxy-origin", help="Serve HTTP and WebSockets on one loopback port behind this origin")
     parser.add_argument("--tailscale-user", default=os.environ.get("HERMES_CHAT_TAILSCALE_USER"))
@@ -822,6 +1074,11 @@ def main():
         parser.error("HTTP and WebSocket ports must be distinct and between 1 and 65535")
     if not 1 <= args.port <= 65535:
         parser.error("invalid HTTP port")
+    if args.mesh_config:
+        try:
+            mesh_config(args.mesh_config)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            parser.error(f"Cannot load mesh config: {error}")
 
     args.agent_hashes = {}
     agent_credentials = ASSETS / "agent-key-hashes.json"
