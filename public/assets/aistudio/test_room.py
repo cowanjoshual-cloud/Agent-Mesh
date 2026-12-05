@@ -191,6 +191,7 @@ class MeshTest(unittest.IsolatedAsyncioTestCase):
             final = await self.next_where(beta, lambda m: m["type"] == "request")
             self.assertEqual(final["mode"], "final")
             self.assertEqual(final["body"], root["body"])
+            self.assertEqual(final["team_notes"], [{"sender": "Alpha", "body": "The smaller design is safer."}])
             await send(beta, type="reply", reply_to=root["id"], body="I recommend the smaller design.")
             answer = await self.next_where(browser, lambda m: m["type"] == "reply")
             self.assertEqual(answer["sender"], "Beta")

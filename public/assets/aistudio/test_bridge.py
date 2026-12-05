@@ -53,3 +53,7 @@ class RoomStateTest(unittest.TestCase):
         self.assertEqual(result["nominee"], "Beta")
         self.assertEqual(result["body"], "A useful note.")
         self.assertEqual(result["seen_through"], 4)
+        for text in ("[[LEAD: Beta]]\r\nMy note.", "[[LEAD: Beta]] — My note."):
+            result = room_answer(turn, text, "session", 4, ["Beta"])
+            self.assertEqual(result["nominee"], "Beta")
+            self.assertEqual(result["body"], "My note.")

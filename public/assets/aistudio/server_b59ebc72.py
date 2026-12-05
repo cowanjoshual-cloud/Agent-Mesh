@@ -123,6 +123,7 @@ class Exchange:
         self.members = members
         self.remaining_handoffs = MAX_HANDOFFS
         self.votes = {}
+        self.team_notes = {}
         self.read_through = {}
         self.latest_note = {}
         self.reviewed = set()
@@ -214,6 +215,10 @@ class Room:
             }
             if mode == "review":
                 job["question"] = exchange.root["body"]
+            elif mode == "final":
+                job["team_notes"] = [
+                    {"sender": agent, "body": note[:1600]} for agent, note in exchange.team_notes.items()
+                ]
             if client not in self.session_bridges:
                 job["context"] = [
                     {"sender": item["sender"], "body": item["body"][:1200]}
@@ -339,6 +344,8 @@ class Room:
             body = data["body"][:MESSAGE_LIMIT]
             nominee = data.get("nominee")
             exchange.votes[name] = nominee if nominee in exchange.members else name
+            notes = exchange.team_notes.setdefault(name, "")
+            exchange.team_notes[name] = (notes[:750] + "\n" + body[:840]).strip() if notes else body[:1600]
             note = {
                 "id": uuid4().hex, "type": "discussion", "sender": name, "target": "Team discussion",
                 "body": body, "discussion_of": exchange.root["id"], "ts": int(time.time()), "delivery": {},

@@ -120,17 +120,20 @@ def make_prompt(name, request, participants, transcript, omitted):
             "Also answer exactly [[PASS]] if you would only repeat what is already in the discussion.",
             "Otherwise, start with [[LEAD: AgentName]], choosing the teammate best placed to answer the operator.",
             "You can nominate yourself. Then put a short substantive working note or peer question on the next line.",
-            "Address peers by ordinary name if useful. Speak to the teammates in the note, and leave the operator reply to the spokesperson.",
+            "Give teammates the actual idea or question in a brief working note. Save the finished answer for the spokesperson.",
         ))
         if mode == "review" and isinstance(request.get("question"), str):
             lines.extend(("", "Original operator question:", request["question"]))
     elif mode == "final":
         lines.extend((
             "Your teammates selected you as the spokesperson for this operator message.",
-            "Give one direct, useful answer to the operator using the shared discussion and your expertise.",
-            "Use the notes you have actually seen. Some teammates might still be working.",
-            "Do not include nomination or pass markers, and do not start another handoff.",
+            "Give one direct, useful answer to the operator. Synthesize the concrete ideas in the team notes.",
+            "If the operator asked for contributions from specific teammates, include those teammates' ideas when available.",
+            "Keep useful specifics from the notes. If you choose a different idea, explain the reason briefly.",
+            "Some teammates might still be working. Do not include nomination or pass markers or start a handoff.",
         ))
+        if request.get("team_notes"):
+            lines.extend(("", "Team notes for this question:", json.dumps(request["team_notes"], ensure_ascii=False)))
     else:
         lines.extend((
             "Respond to the current message as yourself. To invite a peer to answer or continue the discussion, start",
@@ -195,13 +198,13 @@ def room_answer(request, answer, session_id, cursor, participants):
     text = answer.strip().strip("`").strip()
     if text.upper() == PASS:
         return {"type": "pass", "reply_to": request["id"], "seen_through": cursor}
-    first, _, body = text.partition("\n")
-    match = re.fullmatch(r"\[\[LEAD:\s*([A-Za-z0-9_-]+)\s*\]\]", first, re.IGNORECASE)
-    if match and body.strip():
-        result["body"] = body.strip()[:8000]
-        result["nominee"] = next((name for name in participants if name.casefold() == match[1].casefold()), None)
-    elif match:
-        return {"type": "pass", "reply_to": request["id"], "seen_through": cursor}
+    marker = re.match(r"\[\[LEAD:\s*([A-Za-z0-9_-]+)\s*\]\]", text, re.IGNORECASE)
+    if marker:
+        body = text[marker.end():].lstrip(" \r\n\t:–—-")
+        if not body:
+            return {"type": "pass", "reply_to": request["id"], "seen_through": cursor}
+        result["body"] = body[:8000]
+        result["nominee"] = next((name for name in participants if name.casefold() == marker[1].casefold()), None)
     return result
 
 
