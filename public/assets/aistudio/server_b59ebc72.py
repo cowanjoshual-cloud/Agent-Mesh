@@ -17,7 +17,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
-from mesh_peer import Journal, authorized_peer, matches_identity, mesh_config, public_event, request_peer
+from mesh_peer import HISTORY_PAGE_BYTES, Journal, authorized_peer, matches_identity, mesh_config, public_event, request_peer
 
 LOG = logging.getLogger("hermes-room")
 UI = Path(__file__).with_name("ui.html")
@@ -37,13 +37,33 @@ class Room:
 
     async def send(self, ws, message):
         try:
-            await asyncio.wait_for(ws.send(json.dumps(message)), 3)
+            await asyncio.wait_for(ws.send(json.dumps(message, ensure_ascii=False)), 3)
             return True
         except (ConnectionClosed, TimeoutError):
             return False
 
     async def broadcast(self, message):
         await asyncio.gather(*(self.send(ws, message) for ws in tuple(self.clients)))
+
+    async def send_history(self, messages, ws=None):
+        page = []
+        byte_count = 0
+        for event in messages:
+            size = len(json.dumps(event, ensure_ascii=False).encode())
+            if page and byte_count + size > HISTORY_PAGE_BYTES:
+                envelope = {"type": "history", "messages": page}
+                if ws is None:
+                    await self.broadcast(envelope)
+                else:
+                    await self.send(ws, envelope)
+                page, byte_count = [], 0
+            page.append(event)
+            byte_count += size
+        if ws is None:
+            if page:
+                await self.broadcast({"type": "history", "messages": page})
+        else:
+            await self.send(ws, {"type": "history", "messages": page})
 
     def presence(self):
         return [presence for presence in self.clients.values() if presence]
@@ -74,7 +94,7 @@ class Room:
                 )
                 historical = [event for event in events if event["ts"] < time.time() - 15]
                 if historical:
-                    await self.broadcast({"type": "history", "messages": historical})
+                    await self.send_history(historical)
                 for event in events:
                     if event not in historical:
                         await self.broadcast(event)
@@ -147,9 +167,19 @@ class Room:
             return
         if client_id:
             event["id"] = str(uuid5(NAMESPACE_URL, json.dumps([sender["name"].casefold(), client_id])))
-        for key in ("threadId", "contextMode", "participants", "resetContext"):
-            if key in message:
-                event[key] = message[key]
+        thread = message.get("threadId")
+        if isinstance(thread, str) and 0 < len(thread) <= 128:
+            event["threadId"] = thread
+        mode = message.get("contextMode")
+        if mode in ("ALL_HANDS", "MULTI_SELECT", "AGENT_DM", "JARVIS"):
+            event["contextMode"] = mode
+        participants = message.get("participants")
+        if isinstance(participants, list) and len(participants) <= 8 and all(
+            isinstance(name, str) and 0 < len(name) <= 80 for name in participants
+        ):
+            event["participants"] = participants
+        if isinstance(message.get("resetContext"), bool):
+            event["resetContext"] = message["resetContext"]
         if message.get("direct") or message.get("contextMode") == "AGENT_DM":
             target = target.strip().removeprefix("@")
             event["target"] = target
@@ -209,7 +239,7 @@ class Room:
                 return
         self.clients[ws] = None
         try:
-            await self.send(ws, {"type": "history", "messages": self.journal.snapshot()})
+            await self.send_history(self.journal.snapshot(), ws)
             for entry in self.presence() + [p for group in self.remote_presence.values() for p in group.values()]:
                 await self.send(ws, entry)
             async for raw in ws:
@@ -266,7 +296,7 @@ def handler_for(room, loop, ws_port):
             self.wfile.write(body)
 
         def json(self, status, body):
-            self.reply(status, json.dumps(body).encode())
+            self.reply(status, json.dumps(body, ensure_ascii=False).encode())
 
         def do_GET(self):
             path = urlsplit(self.path).path

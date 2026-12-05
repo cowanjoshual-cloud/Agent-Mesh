@@ -12,6 +12,9 @@ from uuid import uuid4
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
+HISTORY_PAGE_BYTES = 512_000
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -55,7 +58,7 @@ def matches_identity(digest, credential):
 
 
 def request_peer(peer, path, payload=None):
-    data = None if payload is None else json.dumps(payload).encode()
+    data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode()
     request = Request(peer["http"].rstrip("/") + path, data, {
         "Authorization": "Bearer " + peer["token"],
         "Content-Type": "application/json",
@@ -105,10 +108,18 @@ class Journal:
             "SELECT seq, payload FROM relay JOIN room USING(id) WHERE seq > ? ORDER BY seq LIMIT ?",
             (after, limit + 1),
         ).fetchall()
-        messages = [json.loads(payload) for _, payload in rows[:limit]]
-        cursor = rows[min(len(rows), limit) - 1][0] if rows else after
+        messages = []
+        cursor = after
+        byte_count = 0
+        for seq, payload in rows[:limit]:
+            size = len(payload.encode())
+            if messages and byte_count + size > HISTORY_PAGE_BYTES:
+                break
+            messages.append(json.loads(payload))
+            byte_count += size
+            cursor = seq
         return {"messages": messages, "cursor": cursor, "epoch": current_epoch,
-                "more": len(rows) > limit, "remaining": max(0, (tail or cursor) - cursor),
+                "more": len(messages) < len(rows), "remaining": max(0, (tail or cursor) - cursor),
                 "gap": reset or (floor is not None and after < floor - 1)}
 
     def add(self, message):
@@ -128,7 +139,7 @@ class Journal:
         if result.rowcount != 1:
             return False
         self.db.execute("INSERT INTO room VALUES (?, ?, ?)",
-                        (message["id"], message["ts"], json.dumps(message)))
+                        (message["id"], message["ts"], json.dumps(message, ensure_ascii=False)))
         self.db.execute("INSERT INTO relay(id) VALUES (?)", (message["id"],))
         cutoff = self.db.execute(
             "SELECT seq FROM relay ORDER BY seq DESC LIMIT 1 OFFSET ?", (self.capacity,)

@@ -186,5 +186,20 @@ class JournalTests(unittest.TestCase):
                 with_source.db.close()
 
 
+    def test_large_unicode_history_pages_make_forward_progress(self):
+        journal = Journal(":memory:")
+        self.addCleanup(journal.db.close)
+        body = chr(0x1F63A) * 8192
+        for index in range(25):
+            journal.add({"id": str(index), "ts": index, "body": body})
+        first = journal.peer_page(0, "")
+        self.assertTrue(first["more"])
+        self.assertGreater(len(first["messages"]), 0)
+        self.assertLess(len(json.dumps(first, ensure_ascii=False).encode()), 530_000)
+        second = journal.peer_page(first["cursor"], first["epoch"])
+        self.assertFalse(second["more"])
+        self.assertEqual(25, len(first["messages"]) + len(second["messages"]))
+
+
 if __name__ == "__main__":
     unittest.main()
