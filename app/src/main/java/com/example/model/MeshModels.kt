@@ -124,6 +124,7 @@ data class TailnetSettings(
     val notificationsEnabled: Boolean = true,
     val voiceEnabled: Boolean = true,
     val jarvisAutoBoot: Boolean = true,
+    val jarvisAutonomousMode: Boolean = false,
     val setupCompleted: Boolean = false,
     val tailscaleApiKey: String = "",
     val jarvisVoiceName: String = "Charon"

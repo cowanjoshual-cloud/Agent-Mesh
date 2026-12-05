@@ -48,7 +48,8 @@ class CloudMeshRepository(
     suspend fun saveUserProfile(
         operatorName: String,
         voiceEnabled: Boolean,
-        jarvisAutoBoot: Boolean
+        jarvisAutoBoot: Boolean,
+        jarvisAutonomousMode: Boolean = false
     ): Result<Unit> {
         var docPath = "users/unauthenticated"
         return try {
@@ -63,6 +64,7 @@ class CloudMeshRepository(
                         "operatorName" to cleanName,
                         "voiceEnabled" to voiceEnabled,
                         "jarvisAutoBoot" to jarvisAutoBoot,
+                        "jarvisAutonomousMode" to jarvisAutonomousMode,
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                 ).await()
@@ -73,6 +75,7 @@ class CloudMeshRepository(
                         "operatorName" to cleanName,
                         "voiceEnabled" to voiceEnabled,
                         "jarvisAutoBoot" to jarvisAutoBoot,
+                        "jarvisAutonomousMode" to jarvisAutonomousMode,
                         "createdAt" to FieldValue.serverTimestamp(),
                         "updatedAt" to FieldValue.serverTimestamp()
                     )

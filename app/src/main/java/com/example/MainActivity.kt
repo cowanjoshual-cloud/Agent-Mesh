@@ -469,7 +469,8 @@ private fun HermesMeshRoot(
                                     onDeleteWidget = viewModel::deleteWidget,
                                     onOpenSettings = { showTailnetSheet = true },
                                     onSelectVoice = viewModel::setJarvisVoice,
-                                    onTestVoice = viewModel::testJarvisVoice
+                                    onTestVoice = viewModel::testJarvisVoice,
+                                    onToggleJarvisAutonomous = viewModel::setJarvisAutonomousMode
                                 )
                             }
                         }

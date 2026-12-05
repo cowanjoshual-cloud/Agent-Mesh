@@ -90,7 +90,18 @@ data class JarvisActionPlan(
     val messageBody: String? = null,
     val blueprintPatch: BlueprintPatchSpec? = null,
     val newRule: RulePatchSpec? = null,
-    val newWidget: WidgetPatchSpec? = null
+    val newWidget: WidgetPatchSpec? = null,
+    /** Agent-to-agent relay: forward content from one agent to another with context. */
+    val relayFrom: String? = null,
+    val relayTo: String? = null,
+    val relayContext: String? = null,
+    /** Status gathering: which agents to poll (empty = all configured). */
+    val gatherTargets: List<String> = emptyList(),
+    /** Broadcast announcement body to all agents. */
+    val broadcastBody: String? = null,
+    /** Follow-up: agent to re-engage after its last response. */
+    val followUpAgent: String? = null,
+    val followUpPrompt: String? = null
 )
 
 class JarvisOrchestrator {
@@ -111,7 +122,11 @@ class JarvisOrchestrator {
                     "ADD_RULE",
                     "ADD_WIDGET",
                     "ROLLBACK_BLUEPRINT",
-                    "OPEN_TAILSCALE"
+                    "OPEN_TAILSCALE",
+                    "RELAY_BETWEEN_AGENTS",
+                    "GATHER_AND_REPORT",
+                    "BROADCAST_TO_ALL",
+                    "FOLLOW_UP_ON_AGENT"
                 ),
                 description = "Primary action to execute on the Hermes Mesh."
             ),
@@ -170,7 +185,14 @@ class JarvisOrchestrator {
             ),
             "widgetTargetAgent" to Schema.string(description = "Target agent for widget click.", nullable = true),
             "widgetCommandText" to Schema.string(description = "Command or text for widget.", nullable = true),
-            "widgetAccentHex" to Schema.string(description = "Hex color for widget.", nullable = true)
+            "widgetAccentHex" to Schema.string(description = "Hex color for widget.", nullable = true),
+            "relayFrom" to Schema.string(description = "Source agent nickname for inter-agent relay.", nullable = true),
+            "relayTo" to Schema.string(description = "Target agent nickname for inter-agent relay.", nullable = true),
+            "relayContext" to Schema.string(description = "Context or summary to prepend when relaying between agents.", nullable = true),
+            "gatherTargets" to Schema.array(items = Schema.string(), description = "Agent nicknames to poll for status (empty = all).", nullable = true),
+            "broadcastBody" to Schema.string(description = "Announcement body to broadcast to all agents.", nullable = true),
+            "followUpAgent" to Schema.string(description = "Agent nickname to re-engage with a follow-up prompt.", nullable = true),
+            "followUpPrompt" to Schema.string(description = "Follow-up prompt to send to the agent.", nullable = true)
         ),
         optionalProperties = listOf(
             "threadTitle", "threadMode", "participants", "autoRelayTurns",
@@ -179,7 +201,8 @@ class JarvisOrchestrator {
             "layoutDensity", "cornerRadiusDp", "fontScale", "tabOrder",
             "showTelemetryBar", "showJarvisOrb", "jarvisPersona", "jarvisVoiceRate", "jarvisVoicePitch",
             "ruleName", "ruleTriggerType", "ruleTriggerFilter", "ruleActionType", "ruleActionTarget", "ruleActionPayload",
-            "widgetTitle", "widgetType", "widgetTargetAgent", "widgetCommandText", "widgetAccentHex"
+            "widgetTitle", "widgetType", "widgetTargetAgent", "widgetCommandText", "widgetAccentHex",
+            "relayFrom", "relayTo", "relayContext", "gatherTargets", "broadcastBody", "followUpAgent", "followUpPrompt"
         )
     )
 
@@ -440,8 +463,98 @@ class JarvisOrchestrator {
             messageBody = json.optStringOrNull("messageBody"),
             blueprintPatch = blueprintPatch,
             newRule = newRule,
-            newWidget = newWidget
+            newWidget = newWidget,
+            relayFrom = json.optStringOrNull("relayFrom"),
+            relayTo = json.optStringOrNull("relayTo"),
+            relayContext = json.optStringOrNull("relayContext"),
+            gatherTargets = json.optJSONArray("gatherTargets")?.let { arr ->
+                (0 until arr.length()).mapNotNull { i ->
+                    arr.optString(i).trim().takeIf { it.isNotEmpty() }
+                }.takeIf { it.isNotEmpty() }
+            } ?: emptyList(),
+            broadcastBody = json.optStringOrNull("broadcastBody"),
+            followUpAgent = json.optStringOrNull("followUpAgent"),
+            followUpPrompt = json.optStringOrNull("followUpPrompt")
         )
+    }
+
+    /**
+     * Autonomous evaluation: given the current mesh state with no user prompt,
+     * Jarvis decides whether to proactively act. Returns null when nothing warrants action.
+     */
+    suspend fun evaluateAutonomousOpportunity(
+        operatorName: String,
+        tailscaleLink: TailscaleLinkState,
+        slots: List<AgentSlotEntity>,
+        runtimes: Map<Int, AgentRuntimeState>,
+        recentMessagesSummary: String,
+        blueprint: LiveBlueprintState
+    ): Result<JarvisActionPlan?> {
+        return try {
+            val onlineSlots = slots.filter { it.isConfigured && runtimes[it.slotIndex]?.isOnline == true }
+            val workingSlots = slots.filter { it.isConfigured && runtimes[it.slotIndex]?.isWorking == true }
+            val offlineSlots = slots.filter { it.isConfigured && runtimes[it.slotIndex]?.isOnline != true }
+
+            val statusSummary = buildString {
+                appendLine("Online agents: ${onlineSlots.joinToString { it.nickname }}")
+                appendLine("Working agents: ${workingSlots.joinToString { slot ->
+                    val rt = runtimes[slot.slotIndex]
+                    val preview = rt?.activePromptPreview ?: "task"
+                    "${slot.nickname}: $preview"
+                }}")
+                appendLine("Offline agents: ${offlineSlots.joinToString { it.nickname }}")
+                appendLine("VPN: ${if (tailscaleLink.isVpnActive) "active" else "inactive"}")
+                if (recentMessagesSummary.isNotBlank()) {
+                    appendLine("Recent mesh traffic:")
+                    appendLine(recentMessagesSummary)
+                }
+            }
+
+            val promptText = buildString {
+                appendLine(blueprint.jarvisPersona)
+                appendLine("Operator Name: $operatorName")
+                appendLine("Tailscale VPN: ${if (tailscaleLink.isVpnActive) "ACTIVE" else "INACTIVE"}")
+                appendLine()
+                appendLine("Current Mesh Status:")
+                appendLine(statusSummary)
+                appendLine()
+                appendLine("Instructions:")
+                appendLine("- You are Jarvis operating in AUTONOMOUS mode. You may proactively act on the mesh without a user command.")
+                appendLine("- If an agent has been offline for a while, you may PING_NODES to check on it.")
+                appendLine("- If two agents should be talking but aren't, you may RELAY_BETWEEN_AGENTS to forward context from one to another.")
+                appendLine("- If you want a full status readout from all agents, use GATHER_AND_REPORT.")
+                appendLine("- If you have an announcement for all agents, use BROADCAST_TO_ALL.")
+                appendLine("- If an agent just responded and you want to follow up, use FOLLOW_UP_ON_AGENT.")
+                appendLine("- If nothing needs doing, return actionType=NONE with a brief spokenReply explaining why.")
+                appendLine("- Always keep spokenReply under 2-3 sentences. Address $operatorName naturally.")
+                appendLine()
+                appendLine("Emit a valid JSON JarvisActionPlan. If no action is warranted, set actionType=NONE.")
+            }
+
+            val jsonString = runWithFallback(primaryActionModel, fallbackActionModel) { model ->
+                val buffer = StringBuilder()
+                model.generateContentStream(content { text(promptText) }).collect { chunk ->
+                    buffer.append(chunk.text.orEmpty())
+                }
+                buffer.toString()
+            }
+
+            if (jsonString.isBlank()) {
+                Result.success(null)
+            } else {
+                val plan = parseActionPlan(jsonString)
+                if (plan.actionType.equals("NONE", ignoreCase = true)) {
+                    Result.success(null)
+                } else {
+                    Result.success(plan)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Jarvis autonomous evaluation failed", e)
+            Result.success(null)
+        }
     }
 
     /**

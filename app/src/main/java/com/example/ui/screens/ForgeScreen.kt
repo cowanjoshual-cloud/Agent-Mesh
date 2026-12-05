@@ -86,10 +86,12 @@ fun ForgeScreen(
     onOpenSettings: () -> Unit,
     onSelectVoice: (String) -> Unit = {},
     onTestVoice: () -> Unit = {},
+    onToggleJarvisAutonomous: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val tokens = LocalTokyoTokens.current
     val bp = state.blueprint
+    val jarvisAutonomous = state.jarvisAutonomousMode
     var reshapePrompt by rememberSaveable { mutableStateOf("") }
     var showRuleDialog by remember { mutableStateOf(false) }
     var showWidgetDialog by remember { mutableStateOf(false) }
@@ -459,6 +461,21 @@ fun ForgeScreen(
                                 onApplyPatch(BlueprintPatchSpec(jarvisVoicePitch = voicePitchSlider), "Voice pitch")
                             }
                         )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "Jarvis Autonomous Mode",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Switch(
+                                checked = jarvisAutonomous,
+                                onCheckedChange = { onToggleJarvisAutonomous(it) }
+                            )
+                        }
                     }
                 }
             }

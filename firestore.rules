@@ -202,8 +202,8 @@ service cloud.firestore {
 
       allow create: if isOwner(userId) &&
                        isValidId(userId) &&
-                       incoming().keys().hasAll(['userId', 'operatorName', 'voiceEnabled', 'jarvisAutoBoot', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['userId', 'operatorName', 'voiceEnabled', 'jarvisAutoBoot', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasAll(['userId', 'operatorName', 'voiceEnabled', 'jarvisAutoBoot', 'jarvisAutonomousMode', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'operatorName', 'voiceEnabled', 'jarvisAutoBoot', 'jarvisAutonomousMode', 'createdAt', 'updatedAt']) &&
                        isValidUserProfile(incoming(), userId);
 
       allow update: if isOwner(userId) &&
@@ -211,7 +211,7 @@ service cloud.firestore {
                        incoming().userId == existing().userId &&
                        incoming().createdAt == existing().createdAt &&
                        isValidUserProfile(incoming(), userId) &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['operatorName', 'voiceEnabled', 'jarvisAutoBoot', 'updatedAt']);
+                       incoming().diff(existing()).affectedKeys().hasOnly(['operatorName', 'voiceEnabled', 'jarvisAutoBoot', 'jarvisAutonomousMode', 'updatedAt']);
 
       allow delete: if isOwner(userId) && isValidId(userId);
 
