@@ -3,6 +3,8 @@
 
 import argparse
 import asyncio
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -96,12 +98,26 @@ class History:
             )
             return [{**json.loads(payload), "sequence": rowid} for rowid, payload in rows]
 
-    def with_delivery(self, message_id, agent, status):
+    def find(self, message_id):
         if self.db is not None:
             result = self.db.execute("SELECT rowid, payload FROM messages WHERE id = ?", (message_id,)).fetchone()
-            message = {**json.loads(result[1]), "sequence": result[0]} if result else None
-        else:
-            message = next((m for m in self.snapshot() if m["id"] == message_id), None)
+            return {**json.loads(result[1]), "sequence": result[0]} if result else None
+        return next((m for m in self.snapshot() if m["id"] == message_id), None)
+
+    def direct_reply(self, message_id, sender):
+        if self.db is not None:
+            result = self.db.execute(
+                "SELECT payload FROM messages WHERE json_extract(payload, '$.reply_to') = ? "
+                "AND json_extract(payload, '$.sender') = ? AND json_extract(payload, '$.type') = 'reply' "
+                "ORDER BY rowid LIMIT 1",
+                (message_id, sender),
+            ).fetchone()
+            return json.loads(result[0]) if result else None
+        return next((m for m in self.snapshot() if m.get("reply_to") == message_id
+                     and m["sender"] == sender and m.get("type") == "reply"), None)
+
+    def with_delivery(self, message_id, agent, status):
+        message = self.find(message_id)
         if message is not None and message.get("delivery", {}).get(agent) == "waiting":
             return {**message, "delivery": {**message["delivery"], agent: status}}
         return None
@@ -135,9 +151,10 @@ class Exchange:
 
 
 class Room:
-    def __init__(self, history, names):
+    def __init__(self, history, names, agent_hashes=None):
         self.history = history
         self.names = names
+        self.agent_hashes = agent_hashes or {}
         self.browsers = set()
         self.agents = {}
         self.session_bridges = set()
@@ -270,6 +287,69 @@ class Room:
                     await self.browser_message(client, data)
         finally:
             self.browsers.discard(client)
+
+    def agent_result(self, message):
+        target = message["target"]
+        status = message["delivery"].get(target, "interrupted")
+        result = {
+            "type": "agent_result", "id": message["id"], "sender": message["sender"],
+            "target": target, "status": status,
+        }
+        if status in {"replied", "failed"}:
+            reply = self.history.direct_reply(message["id"], target)
+            if reply:
+                result["reply"] = {"sender": reply["sender"], "body": reply["body"]}
+        return result
+
+    async def agent_request(self, request):
+        sender, token = request.get("agent"), request.get("token")
+        expected = self.agent_hashes.get(sender) if isinstance(sender, str) else None
+        if not expected or not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{64}", token):
+            return {"type": "agent_error", "body": "Unknown agent credential."}
+        if not hmac.compare_digest(hashlib.sha256(token.encode("ascii")).hexdigest(), expected):
+            return {"type": "agent_error", "body": "Unknown agent credential."}
+        message_id = request.get("id")
+        if not isinstance(message_id, str) or not re.fullmatch(r"[0-9a-f]{32}", message_id):
+            return {"type": "agent_error", "body": "A 32-digit hexadecimal message ID is required."}
+        existing = self.history.find(message_id)
+        owned = existing and existing.get("agent_originated") is True and existing["sender"] == sender
+        if request.get("type") == "result":
+            if owned:
+                return self.agent_result(existing)
+            return {"type": "agent_error", "body": "Message not found for this agent."}
+        if request.get("type") != "send":
+            return {"type": "agent_error", "body": "Unknown agent request type."}
+        target, body = request.get("target"), request.get("body")
+        names = {name.casefold(): name for name in self.names}
+        target = names.get(target.casefold()) if isinstance(target, str) else None
+        if target is None or target == sender or not isinstance(body, str) or not body.strip() or len(body) > MESSAGE_LIMIT:
+            return {"type": "agent_error", "body": "Choose another configured node and enter a message up to 8,000 characters."}
+        body = body.strip()
+        if existing:
+            if owned and existing["target"] == target and existing["body"] == body:
+                return self.agent_result(existing)
+            return {"type": "agent_error", "body": "Message ID already in use."}
+        message = {
+            "id": message_id, "sender": sender, "target": target, "body": body,
+            "ts": int(time.time()), "delivery": {}, "agent_originated": True,
+        }
+        bridges = self.start_jobs(message, [target], Exchange(message))
+        self.history.save(message)
+        await self.publish_message(message)
+        await self.dispatch(message, bridges)
+        return self.agent_result(self.history.find(message_id))
+
+    async def agent_client(self, client):
+        messages = self.read_messages(client)
+        try:
+            async with asyncio.timeout(8):
+                request = await anext(messages, None)
+        except TimeoutError:
+            return
+        if request is not None:
+            async with self.turn_lock:
+                result = await self.agent_request(request)
+            await self.send(client, result)
 
     async def sync_bridge(self, client, hello):
         cursor = hello.get("cursor")
@@ -478,7 +558,9 @@ class Room:
 
     async def connect(self, client):
         path = urlsplit(client.request.path).path
-        if client.request.headers.get("Origin") or path == "/ws/android":
+        if path == "/ws/agent":
+            await self.agent_client(client)
+        elif client.request.headers.get("Origin") or path == "/ws/android":
             await self.browser(client)
         else:
             await self.bridge(client)
@@ -566,7 +648,7 @@ def handshake(host, port, web=None, proxy_origin=None, tailscale_user=None):
             return connection.respond(HTTPStatus.FORBIDDEN, "This room is private\n")
 
         path = urlsplit(request.path).path
-        if path not in {"/ws", "/ws/android", "/"} or not request.headers.get("Upgrade"):
+        if path not in {"/ws", "/ws/android", "/ws/agent", "/"} or not request.headers.get("Upgrade"):
             if web is None:
                 return connection.respond(HTTPStatus.NOT_FOUND, "WebSocket endpoint: /ws\n")
             status, content_type, body = web.response(path)
@@ -598,7 +680,7 @@ def handshake(host, port, web=None, proxy_origin=None, tailscale_user=None):
 
 
 async def run(args, ui, history):
-    room = Room(history, args.agent)
+    room = Room(history, args.agent, args.agent_hashes)
     proxy_mode = args.proxy_origin is not None
     ws_port = args.port if proxy_mode else (args.ws_port or args.port + 1)
     web = Web(history, ui, None if proxy_mode else ws_port)
@@ -662,6 +744,20 @@ def main():
         parser.error("HTTP and WebSocket ports must be distinct and between 1 and 65535")
     if not 1 <= args.port <= 65535:
         parser.error("invalid HTTP port")
+
+    args.agent_hashes = {}
+    agent_credentials = ASSETS / "agent-key-hashes.json"
+    if agent_credentials.is_file():
+        try:
+            hashes = json.loads(agent_credentials.read_text(encoding="utf-8"))
+            if not args.proxy_origin or not isinstance(hashes, dict) or any(
+                name not in args.agent or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                for name, digest in hashes.items()
+            ):
+                raise ValueError("Expected named agent credentials on a private room")
+            args.agent_hashes = hashes
+        except (OSError, ValueError) as error:
+            parser.error(f"Cannot load agent credentials: {error}")
 
     ui_path = ASSETS / "ui_11551038.html"
     if not ui_path.is_file():

@@ -19,7 +19,7 @@ from websockets.exceptions import WebSocketException
 
 LOG = logging.getLogger("hermes-mesh-bridge")
 CONTEXT_BUDGET = 10_000
-ROOM_TOOLSET = "todo"
+ROOM_TOOLSET = "agora,bot_forge,camofox,clarify,code_execution,computer_use,connections,context_engine,cronjob,delegation,file,image_gen,memory,session_search,skills,terminal,todo,tts,vision,web,mesh_room"
 PASS = "[[PASS]]"
 
 
