@@ -32,8 +32,10 @@ class MeshTransportClient(
     private val historyAdapter = moshi.adapter(HistoryResponse::class.java)
 
     private val okHttpClient = OkHttpClient.Builder()
+        .followRedirects(false)
         .pingInterval(20, TimeUnit.SECONDS)
         .connectTimeout(6, TimeUnit.SECONDS)
+        .callTimeout(8, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
@@ -48,31 +50,29 @@ class MeshTransportClient(
     fun start(hubHost: String, httpPort: Int, wsPort: Int, operatorName: String, authToken: String = "") {
         stop()
         val cleanToken = authToken.trim()
-        val host = hubHost.trim()
-            .removePrefix("http://")
-            .removePrefix("https://")
-            .removePrefix("ws://")
-            .removePrefix("wss://")
-            .substringBefore("/")
-            .substringBefore(":")
-            .trim()
-        if (host.isEmpty()) {
+        val hosts = hubHost.split(',').mapNotNull { value ->
+            value.trim().takeIf { it.matches(Regex("[A-Za-z0-9.-]+")) }
+        }.distinct()
+        if (hosts.isEmpty()) {
             onStatusChanged(TransportStatus.DISCONNECTED, "Tap to connect to a room")
             return
         }
         shouldRun = true
         connectJob = scope.launch(Dispatchers.IO) {
             var backoffMs = 1500L
+            var nextHost = 0
             while (isActive && shouldRun) {
-                onStatusChanged(TransportStatus.CONNECTING, "Connecting to $host:$wsPort…")
+                val host = hosts[nextHost]
+                nextHost = (nextHost + 1) % hosts.size
+                onStatusChanged(TransportStatus.CONNECTING, "Connecting to $host:$wsPortâ€¦")
                 fetchHistory(host, httpPort, cleanToken)
                 val connected = openSocketAndWait(host, wsPort, operatorName, cleanToken)
                 if (!shouldRun) break
                 if (connected) {
                     backoffMs = 1500L
                 }
-                onStatusChanged(TransportStatus.CONNECTING, "Reconnecting to $host:$wsPort…")
-                delay(backoffMs)
+                onStatusChanged(TransportStatus.CONNECTING, "Reconnecting to $host:$wsPortâ€¦")
+                delay(kotlin.random.Random.nextLong(backoffMs, backoffMs + 500))
                 backoffMs = (backoffMs * 2).coerceAtMost(10_000L)
             }
         }
@@ -116,7 +116,7 @@ class MeshTransportClient(
         val ws = okHttpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 didOpen = true
-                onStatusChanged(TransportStatus.CONNECTED, "Live · $host:$wsPort")
+                onStatusChanged(TransportStatus.CONNECTED, "Live Â· $host:$wsPort")
                 val presence = WirePacket(
                     type = "presence",
                     name = operatorName,
@@ -151,7 +151,8 @@ class MeshTransportClient(
         return try {
             signal.await()
         } finally {
-            activeWebSocket = null
+            if (activeWebSocket === ws) activeWebSocket = null
+            ws.cancel()
         }
     }
 
@@ -162,9 +163,9 @@ class MeshTransportClient(
 
     fun stop() {
         shouldRun = false
+        activeWebSocket?.cancel()
         connectJob?.cancel()
         connectJob = null
-        runCatching { activeWebSocket?.close(1000, "Client stopped") }
         activeWebSocket = null
     }
 }

@@ -6,6 +6,7 @@ import sqlite3
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
+from uuid import uuid4
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
@@ -57,15 +58,56 @@ class Journal:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("CREATE TABLE IF NOT EXISTS room "
                         "(id TEXT PRIMARY KEY, ts INTEGER NOT NULL, payload TEXT NOT NULL)")
-        self.db.commit()
+        self.db.execute("CREATE TABLE IF NOT EXISTS relay (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS mesh_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY, received INTEGER NOT NULL)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS seen_received ON seen(received)")
+        with self.db:
+            if self.load_state("journal_id") is None:
+                self.db.execute("INSERT OR IGNORE INTO relay(id) SELECT id FROM room ORDER BY ts, id")
+                self.save_state("journal_id", str(uuid4()))
+            self.db.execute("INSERT OR IGNORE INTO seen SELECT id, ? FROM room", (int(time.time()),))
+
+    def load_state(self, key):
+        row = self.db.execute("SELECT value FROM mesh_state WHERE key = ?", (key,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def save_state(self, key, value):
+        self.db.execute("INSERT OR REPLACE INTO mesh_state VALUES (?, ?)", (key, json.dumps(value)))
+
+    def peer_page(self, after, epoch, limit=200):
+        current_epoch = self.load_state("journal_id")
+        floor = self.db.execute("SELECT MIN(seq) FROM relay").fetchone()[0]
+        reset = bool(epoch and epoch != current_epoch)
+        if reset:
+            after = 0
+        rows = self.db.execute(
+            "SELECT seq, payload FROM relay JOIN room USING(id) WHERE seq > ? ORDER BY seq LIMIT ?",
+            (after, limit + 1),
+        ).fetchall()
+        messages = [json.loads(payload) for _, payload in rows[:limit]]
+        cursor = rows[min(len(rows), limit) - 1][0] if rows else after
+        return {"messages": messages, "cursor": cursor, "epoch": current_epoch,
+                "more": len(rows) > limit, "gap": reset or (floor is not None and after < floor - 1)}
 
     def add(self, message):
         with self.db:
-            result = self.db.execute("INSERT OR IGNORE INTO room VALUES (?, ?, ?)",
-                                     (message["id"], message["ts"], json.dumps(message)))
-            self.db.execute("DELETE FROM room WHERE id IN (SELECT id FROM room "
-                            "ORDER BY ts DESC, id DESC LIMIT -1 OFFSET ?)", (self.capacity,))
-            return result.rowcount == 1
+            result = self.db.execute("INSERT OR IGNORE INTO seen VALUES (?, ?)",
+                                     (message["id"], int(time.time())))
+            if result.rowcount != 1:
+                return False
+            self.db.execute("INSERT INTO room VALUES (?, ?, ?)",
+                            (message["id"], message["ts"], json.dumps(message)))
+            self.db.execute("INSERT INTO relay(id) VALUES (?)", (message["id"],))
+            cutoff = self.db.execute(
+                "SELECT seq FROM relay ORDER BY seq DESC LIMIT 1 OFFSET ?", (self.capacity,)
+            ).fetchone()
+            if cutoff:
+                self.db.execute("DELETE FROM room WHERE id IN (SELECT id FROM relay WHERE seq <= ?)", cutoff)
+                self.db.execute("DELETE FROM relay WHERE seq <= ?", cutoff)
+            self.db.execute("DELETE FROM seen WHERE received < ? AND id NOT IN (SELECT id FROM room)",
+                            (int(time.time()) - 30 * 86400,))
+            return True
 
     def snapshot(self, limit=200):
         rows = self.db.execute("SELECT payload FROM room ORDER BY ts DESC, id DESC LIMIT ?", (limit,))

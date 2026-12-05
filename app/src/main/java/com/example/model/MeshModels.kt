@@ -75,7 +75,10 @@ data class WirePacket(
     val contextMode: String? = null,
     val replyTo: String? = null,
     val deviceLabel: String? = null,
-    val resetContext: Boolean? = null
+    val resetContext: Boolean? = null,
+    val direct: Boolean = false,
+    @com.squareup.moshi.Json(name = "to_node") val toNode: String? = null,
+    @com.squareup.moshi.Json(name = "from_node") val fromNode: String? = null
 )
 
 @JsonClass(generateAdapter = true)
@@ -117,6 +120,7 @@ data class TailnetSettings(
     val connectionMode: ConnectionMode = ConnectionMode.PHONE_HUB,
     val operatorName: String = "Josh",
     val hubHost: String = "",
+    val hubToken: String = "",
     val httpPort: Int = 8123,
     val wsPort: Int = 8124,
     val pingIntervalSec: Int = 15,

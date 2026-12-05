@@ -8,9 +8,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
 import os
+import random
 from pathlib import Path
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from websockets.asyncio.server import serve
@@ -46,16 +47,37 @@ class Room:
     def presence(self):
         return [presence for presence in self.clients.values() if presence]
 
-    def snapshot(self):
-        return {"messages": self.journal.snapshot(), "presence": self.presence()}
+    def snapshot(self, after=None, epoch=None):
+        page = {"messages": self.journal.snapshot()} if after is None else self.journal.peer_page(after, epoch)
+        return {**page, "presence": self.presence()}
 
     async def sync_peer(self, name, peer):
+        state_key = "peer:" + name
+        cursor, epoch = self.journal.load_state(state_key) or (0, "")
         try:
-            snapshot = await asyncio.to_thread(request_peer, peer, "/mesh/room")
-            presence = {p["name"]: {**p, "node": name} for p in snapshot["presence"]}
-        except (OSError, ValueError, TypeError, KeyError):
+            # Bound work per round so a busy peer cannot monopolize synchronization.
+            for _ in range(5):
+                query = urlencode({"after": cursor, "epoch": epoch})
+                snapshot = await asyncio.to_thread(request_peer, peer, "/mesh/room?" + query)
+                presence = {p["name"]: {**p, "node": name} for p in snapshot["presence"]}
+                if snapshot.get("gap"):
+                    LOG.warning("History gap or journal reset while syncing peer %s", name)
+                events = [event for event in snapshot["messages"]
+                          if public_event(event) and self.journal.add(event)]
+                if "cursor" in snapshot:
+                    cursor, epoch = snapshot["cursor"], snapshot["epoch"]
+                    with self.journal.db:
+                        self.journal.save_state(state_key, [cursor, epoch])
+                historical = [event for event in events if event["ts"] < time.time() - 15]
+                if historical:
+                    await self.broadcast({"type": "history", "messages": historical})
+                for event in events:
+                    if event not in historical:
+                        await self.broadcast(event)
+                if not snapshot.get("more"):
+                    break
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
             presence = {}
-            snapshot = {"messages": []}
 
         previous = self.remote_presence.get(name, {})
         self.remote_presence[name] = presence
@@ -65,23 +87,10 @@ class Room:
             if previous.get(participant) != entry:
                 await self.broadcast(entry)
 
-        new_events = []
-        for event in snapshot["messages"]:
-            if public_event(event) and self.journal.add(event):
-                new_events.append(event)
-        if new_events:
-            # Catch-up is display/context only. Fresh events may trigger a reply.
-            historical = [event for event in new_events if event["ts"] < time.time() - 15]
-            if historical:
-                await self.broadcast({"type": "history", "messages": historical})
-            for event in new_events:
-                if event not in historical:
-                    await self.broadcast(event)
-
     async def sync(self):
         while True:
             await asyncio.gather(*(self.sync_peer(name, peer) for name, peer in self.peers.items()))
-            await asyncio.sleep(2)
+            await asyncio.sleep(random.uniform(1.8, 2.2))
 
     async def deliver_direct(self, source, message):
         target = message.get("target")
@@ -117,10 +126,14 @@ class Room:
         event = {"type": message.get("type", "chat"), "sender": sender["name"],
                  "target": target, "body": message.get("body"), "ts": int(time.time()),
                  "id": str(uuid4())}
-        if not public_event({**event, "target": "@all", "contextMode": None}):
-            return
         client_id = message.get("id")
-        if isinstance(client_id, str) and 0 < len(client_id) <= 160:
+        if not isinstance(client_id, str) or not 0 < len(client_id) <= 160:
+            client_id = None
+        if not public_event({**event, "target": "@all", "contextMode": None}):
+            await self.send(ws, {"type": "delivery_error", "client_id": client_id,
+                                 "body": "Message rejected. Use 1 to 8,192 characters."})
+            return
+        if client_id:
             event["id"] = str(uuid5(NAMESPACE_URL, json.dumps([sender["name"], client_id])))
         for key in ("threadId", "contextMode", "participants", "resetContext"):
             if key in message:
@@ -149,7 +162,9 @@ class Room:
                 await self.send(ws, {**event, "direct": True, "from_node": self.node, "to_node": node})
             else:
                 await self.send(ws, {"type": "delivery_error", "body": "Direct delivery could not be confirmed.",
-                                     "target": target, "to_node": node, "draft": event["body"]})
+                                     "target": target, "to_node": node, "draft": event["body"],
+                                     "client_id": client_id})
+                return
         elif target in ("@all", "@room"):
             if self.journal.add(event):
                 await self.broadcast(event)
@@ -159,6 +174,8 @@ class Room:
             event["target"] = "@all"
             if self.journal.add(event):
                 await self.broadcast(event)
+        if client_id:
+            await self.send(ws, {"type": "accepted", "client_id": client_id})
 
     async def handle(self, ws):
         if urlsplit(ws.request.path).path != "/ws":
@@ -240,15 +257,27 @@ def handler_for(room, loop, ws_port):
             elif path == "/api/hosts":
                 self.json(200, {"peers": [{"http": p["http"], "ws": p["ws"]} for p in room.peers.values()]})
             elif path == "/api/messages":
-                messages = room.journal.snapshot()
+                async def history():
+                    return room.journal.snapshot()
+
+                messages = asyncio.run_coroutine_threadsafe(history(), loop).result(4)
                 self.json(200, {"messages": messages, "count": len(messages)})
             elif path == "/mesh/room":
                 if authorized_peer(room.peers, self.headers.get("Authorization", "")) is None:
                     self.json(401, {"error": "unauthorized"})
                     return
 
+                query = parse_qs(urlsplit(self.path).query)
+                try:
+                    after = int(query["after"][0]) if "after" in query else None
+                    if after is not None and not 0 <= after <= 2**63 - 1:
+                        raise ValueError
+                except ValueError:
+                    self.json(400, {"error": "invalid cursor"})
+                    return
+
                 async def snapshot():
-                    return room.snapshot()
+                    return room.snapshot(after, query.get("epoch", [""])[0])
 
                 self.json(200, asyncio.run_coroutine_threadsafe(snapshot(), loop).result(4))
             else:

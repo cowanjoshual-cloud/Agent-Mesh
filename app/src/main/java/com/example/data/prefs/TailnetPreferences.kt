@@ -10,6 +10,10 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.ConnectionMode
 import com.example.model.TailnetSettings
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -17,9 +21,24 @@ private val Context.tailnetDataStore: DataStore<Preferences> by preferencesDataS
 
 class TailnetPreferences(private val context: Context) {
 
+    init {
+        // Migrate existing plaintext API keys once, without blocking app startup.
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            runCatching {
+                context.tailnetDataStore.edit { prefs ->
+                    val legacy = prefs[Keys.TAILSCALE_API_KEY].orEmpty()
+                    if (legacy.isNotBlank() && !TailnetSecretCipher.isEncrypted(legacy)) {
+                        prefs[Keys.TAILSCALE_API_KEY] = TailnetSecretCipher.encrypt(legacy)
+                    }
+                }
+            }
+        }
+    }
+
     private object Keys {
         val CONNECTION_MODE = stringPreferencesKey("connection_mode")
         val OPERATOR_NAME = stringPreferencesKey("operator_name")
+        val HUB_TOKEN = stringPreferencesKey("hub_token")
         val HUB_HOST = stringPreferencesKey("hub_host")
         val HTTP_PORT = intPreferencesKey("http_port")
         val WS_PORT = intPreferencesKey("ws_port")
@@ -27,6 +46,7 @@ class TailnetPreferences(private val context: Context) {
         val BACKGROUND_SERVICE = booleanPreferencesKey("background_service_enabled")
         val NOTIFICATIONS_ENABLED = booleanPreferencesKey("notifications_enabled")
         val VOICE_ENABLED = booleanPreferencesKey("voice_enabled")
+        val JARVIS_AUTONOMY = booleanPreferencesKey("jarvis_autonomous_mode")
         val JARVIS_AUTO_BOOT = booleanPreferencesKey("jarvis_auto_boot")
         val SETUP_COMPLETED = booleanPreferencesKey("setup_completed")
         val TAILSCALE_API_KEY = stringPreferencesKey("tailscale_api_key")
@@ -40,16 +60,17 @@ class TailnetPreferences(private val context: Context) {
         TailnetSettings(
             connectionMode = mode,
             operatorName = prefs[Keys.OPERATOR_NAME]?.ifBlank { "Josh" } ?: "Josh",
-            hubHost = prefs[Keys.HUB_HOST] ?: "",
+            hubHost = prefs[Keys.HUB_HOST] ?: "",            hubToken = TailnetSecretCipher.decrypt(prefs[Keys.HUB_TOKEN].orEmpty()),
             httpPort = prefs[Keys.HTTP_PORT] ?: 8123,
             wsPort = prefs[Keys.WS_PORT] ?: 8124,
             pingIntervalSec = prefs[Keys.PING_INTERVAL_SEC] ?: 15,
             backgroundServiceEnabled = prefs[Keys.BACKGROUND_SERVICE] ?: true,
             notificationsEnabled = prefs[Keys.NOTIFICATIONS_ENABLED] ?: true,
             voiceEnabled = prefs[Keys.VOICE_ENABLED] ?: true,
+            jarvisAutonomousMode = prefs[Keys.JARVIS_AUTONOMY] ?: false,
             jarvisAutoBoot = prefs[Keys.JARVIS_AUTO_BOOT] ?: true,
             setupCompleted = prefs[Keys.SETUP_COMPLETED] ?: false,
-            tailscaleApiKey = prefs[Keys.TAILSCALE_API_KEY] ?: "",
+            tailscaleApiKey = TailnetSecretCipher.decrypt(prefs[Keys.TAILSCALE_API_KEY] ?: ""),
             jarvisVoiceName = prefs[Keys.JARVIS_VOICE_NAME]?.ifBlank { "Charon" } ?: "Charon"
         )
     }
@@ -63,22 +84,26 @@ class TailnetPreferences(private val context: Context) {
             val current = TailnetSettings(
                 connectionMode = currentMode,
                 operatorName = prefs[Keys.OPERATOR_NAME] ?: "Josh",
-                hubHost = prefs[Keys.HUB_HOST] ?: "",
+                hubHost = prefs[Keys.HUB_HOST] ?: "",                hubToken = TailnetSecretCipher.decrypt(prefs[Keys.HUB_TOKEN].orEmpty()),
                 httpPort = prefs[Keys.HTTP_PORT] ?: 8123,
                 wsPort = prefs[Keys.WS_PORT] ?: 8124,
                 pingIntervalSec = prefs[Keys.PING_INTERVAL_SEC] ?: 15,
                 backgroundServiceEnabled = prefs[Keys.BACKGROUND_SERVICE] ?: true,
                 notificationsEnabled = prefs[Keys.NOTIFICATIONS_ENABLED] ?: true,
                 voiceEnabled = prefs[Keys.VOICE_ENABLED] ?: true,
+                jarvisAutonomousMode = prefs[Keys.JARVIS_AUTONOMY] ?: false,
                 jarvisAutoBoot = prefs[Keys.JARVIS_AUTO_BOOT] ?: true,
                 setupCompleted = prefs[Keys.SETUP_COMPLETED] ?: false,
-                tailscaleApiKey = prefs[Keys.TAILSCALE_API_KEY] ?: "",
+                tailscaleApiKey = TailnetSecretCipher.decrypt(prefs[Keys.TAILSCALE_API_KEY] ?: ""),
                 jarvisVoiceName = prefs[Keys.JARVIS_VOICE_NAME]?.ifBlank { "Charon" } ?: "Charon"
             )
             val updated = transform(current)
             prefs[Keys.CONNECTION_MODE] = updated.connectionMode.name
             prefs[Keys.OPERATOR_NAME] = updated.operatorName.ifBlank { "Josh" }.take(32)
             prefs[Keys.HUB_HOST] = updated.hubHost.trim()
+            if (current.hubToken != updated.hubToken) {
+                prefs[Keys.HUB_TOKEN] = TailnetSecretCipher.encrypt(updated.hubToken.trim().take(256))
+            }
             prefs[Keys.HTTP_PORT] = updated.httpPort.coerceIn(1024, 65535)
             prefs[Keys.WS_PORT] = updated.wsPort.coerceIn(1024, 65535)
             prefs[Keys.PING_INTERVAL_SEC] = updated.pingIntervalSec.coerceIn(5, 120)
@@ -86,8 +111,9 @@ class TailnetPreferences(private val context: Context) {
             prefs[Keys.NOTIFICATIONS_ENABLED] = updated.notificationsEnabled
             prefs[Keys.VOICE_ENABLED] = updated.voiceEnabled
             prefs[Keys.JARVIS_AUTO_BOOT] = updated.jarvisAutoBoot
+            prefs[Keys.JARVIS_AUTONOMY] = updated.jarvisAutonomousMode
             prefs[Keys.SETUP_COMPLETED] = updated.setupCompleted
-            prefs[Keys.TAILSCALE_API_KEY] = updated.tailscaleApiKey.trim().take(256)
+            prefs[Keys.TAILSCALE_API_KEY] = TailnetSecretCipher.encrypt(updated.tailscaleApiKey.trim().take(256))
             prefs[Keys.JARVIS_VOICE_NAME] = updated.jarvisVoiceName.ifBlank { "Charon" }.take(32)
         }
     }

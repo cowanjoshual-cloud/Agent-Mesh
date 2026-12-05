@@ -121,5 +121,24 @@ class MeshIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 room.journal.db.close()
 
 
+class JournalTests(unittest.TestCase):
+    def test_cursor_pages_retained_history_and_detects_retention_gap(self):
+        journal = Journal(":memory:", capacity=205)
+        self.addCleanup(journal.db.close)
+        for index in range(206):
+            journal.add({"id": str(index), "ts": index, "body": str(index)})
+        first = journal.peer_page(0, "")
+        self.assertTrue(first["gap"])
+        self.assertTrue(first["more"])
+        self.assertEqual("1", first["messages"][0]["id"])
+        second = journal.peer_page(first["cursor"], first["epoch"])
+        self.assertFalse(second["gap"])
+        self.assertFalse(second["more"])
+        self.assertEqual(["201", "202", "203", "204", "205"],
+                         [event["id"] for event in second["messages"]])
+        self.assertFalse(journal.add({"id": "0", "ts": 0, "body": "already seen"}))
+        self.assertTrue(journal.peer_page(second["cursor"], "previous-database")["gap"])
+
+
 if __name__ == "__main__":
     unittest.main()

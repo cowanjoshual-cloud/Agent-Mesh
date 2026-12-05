@@ -9,6 +9,7 @@ import com.example.ai.JarvisOrchestrator
 import com.example.ai.JarvisVoiceEngine
 import com.example.ai.RulePatchSpec
 import com.example.data.HermesMeshRepository
+import com.example.data.cloud.AutomationRulePolicy
 import com.example.data.cloud.CloudMeshRepository
 import com.example.data.cloud.DynamicRuleCloud
 import com.example.data.cloud.DynamicWidgetCloud
@@ -301,6 +302,8 @@ class MeshViewModel(
         }
     }
 
+    private var autonomousEvaluation: kotlinx.coroutines.Job? = null
+
     private fun observeIncomingWirePackets() {
         viewModelScope.launch {
             meshRepository.incomingPackets.collect { event ->
@@ -331,12 +334,18 @@ class MeshViewModel(
                 )
 
                 // Check if remote Hermes embedded a live reshape patch
-                jarvisOrchestrator.extractHermesPatch(body)?.let { patch ->
-                    val bpPatch = patch.first
-                    val rulePatch = patch.second
-                    if (bpPatch != null) applyPatchAndSave(bpPatch, "Reshaped by $sender")
-                    if (rulePatch != null) saveRuleSpec(rulePatch)
-                    speakAndLogJarvis("$sender dynamically updated your Mesh blueprint.")
+                // Remote nodes may suggest patches, but incoming chat is untrusted data.
+                // Never apply remote blueprint or automation changes automatically.
+                jarvisOrchestrator.extractHermesPatch(body)?.let { (bpPatch, rulePatch) ->
+                    val proposed = buildList {
+                        if (bpPatch != null) add("blueprint")
+                        if (rulePatch != null) add("automation rule")
+                    }.joinToString(" and ")
+                    if (proposed.isNotBlank()) {
+                        speakAndLogJarvis(
+                            "$sender proposed a $proposed change. It was not applied; operator approval is required."
+                        )
+                    }
                 }
 
                 // Evaluate dynamic automation rules
@@ -366,13 +375,15 @@ class MeshViewModel(
 
                 // Autonomous Jarvis: when enabled, let Jarvis evaluate and act on agent messages
                 if (meshRepository.settings.value.jarvisAutonomousMode &&
+                    autonomousEvaluation?.isActive != true &&
+                    !packet.direct && packet.contextMode != "AGENT_DM" &&
                     sender.isNotEmpty() &&
                     !sender.equals(meshRepository.settings.value.operatorName, ignoreCase = true) &&
                     !sender.equals("Jarvis", ignoreCase = true)
                 ) {
                     val recentSummary = activeMessagesFlow.value.takeLast(10)
                         .joinToString("\\n") { "${it.sender} -> ${it.target}: ${it.body.take(140)}" }
-                    viewModelScope.launch {
+                    autonomousEvaluation = viewModelScope.launch {
                         evaluateJarvisAutonomous(
                             operatorName = meshRepository.settings.value.operatorName,
                             tailscaleLink = meshRepository.tailscaleLink.value,
@@ -380,8 +391,6 @@ class MeshViewModel(
                             runtimes = meshRepository.runtimeStates.value,
                             recentMessagesSummary = recentSummary,
                             blueprint = blueprintFlow.value,
-                            triggeringSender = sender,
-                            triggeringBody = body,
                             triggeringThreadId = threadId
                         )
                     }
@@ -650,6 +659,19 @@ class MeshViewModel(
         threadId: String,
         speakResult: Boolean
     ) {
+        // Model output is a proposal, not an authorization token. Keep discovery,
+        // status pings and opening OS settings available; gate all side effects.
+        val permittedActions = setOf("NONE", "RUN_DISCOVERY", "PING_NODES", "OPEN_TAILSCALE", "GATHER_AND_REPORT")
+        if (plan.actionType !in permittedActions) {
+            speakAndLogJarvis(
+                "Jarvis proposed ${plan.actionType}, but did not execute it. " +
+                    "Operator approval is required. Proposed response: ${plan.spokenReply}",
+                threadId,
+                speakResult
+            )
+            return
+        }
+
         speakAndLogJarvis(plan.spokenReply, threadId, speakResult)
 
         when (plan.actionType) {
@@ -658,7 +680,7 @@ class MeshViewModel(
                     ?: if (plan.participants.size == 2) ThreadMode.AGENT_DM else ThreadMode.MULTI_SELECT
                 createNewConversation(
                     title = plan.threadTitle ?: if (mode == ThreadMode.AGENT_DM) {
-                        "DM: ${plan.participants.joinToString(" ↔ ")}"
+                        "DM: ${plan.participants.joinToString(" â†” ")}"
                     } else {
                         "Squad: ${plan.participants.joinToString(", ")}"
                     },
@@ -759,8 +781,6 @@ class MeshViewModel(
         runtimes: Map<Int, AgentRuntimeState>,
         recentMessagesSummary: String,
         blueprint: LiveBlueprintState,
-        triggeringSender: String,
-        triggeringBody: String,
         triggeringThreadId: String
     ) {
         val result = jarvisOrchestrator.evaluateAutonomousOpportunity(
@@ -774,7 +794,12 @@ class MeshViewModel(
         result.onSuccess { plan ->
             plan?.let { p ->
                 jarvisThinkingFlow.value = false
-                executeJarvisPlan(p, triggeringThreadId, speakResult = true)
+                if (!meshRepository.settings.value.jarvisAutonomousMode) return@onSuccess
+                if (p.actionType in setOf("PING_NODES", "GATHER_AND_REPORT")) {
+                    executeJarvisPlan(p, triggeringThreadId, speakResult = true)
+                } else {
+                    speakAndLogJarvis("Jarvis proposed a mesh action for operator review.", triggeringThreadId)
+                }
             }
         }.onFailure { err ->
             Log.w(TAG, "Autonomous Jarvis evaluation failed", err)
@@ -782,9 +807,10 @@ class MeshViewModel(
     }
 
     fun setJarvisAutonomousMode(enabled: Boolean) {
+        if (!enabled) autonomousEvaluation?.cancel()
         meshRepository.updateSettings { it.copy(jarvisAutonomousMode = enabled) }
         val line = if (enabled) {
-            "Jarvis autonomous mode is on. I will watch the mesh and act when I see something worth your attention."
+            "Jarvis autonomous mode is on. I will monitor the mesh and flag actions for your review."
         } else {
             "Jarvis autonomous mode is off. I will only respond when you ask."
         }
@@ -942,6 +968,16 @@ class MeshViewModel(
     }
 
     fun saveRuleSpec(spec: RulePatchSpec, existingId: String? = null) {
+        val validationError = AutomationRulePolicy.validationError(
+            triggerType = spec.triggerType,
+            triggerFilter = spec.triggerFilter,
+            actionType = spec.actionType,
+            enabled = true
+        )
+        if (validationError != null) {
+            cloudErrorFlow.value = validationError
+            return
+        }
         viewModelScope.launch {
             cloudRepository.saveRule(
                 ruleId = existingId ?: "rule_${UUID.randomUUID().toString().take(8)}",
@@ -957,6 +993,17 @@ class MeshViewModel(
     }
 
     fun toggleRuleEnabled(rule: DynamicRuleCloud) {
+        val nextEnabled = !rule.enabled
+        val validationError = AutomationRulePolicy.validationError(
+            triggerType = rule.triggerType,
+            triggerFilter = rule.triggerFilter,
+            actionType = rule.actionType,
+            enabled = nextEnabled
+        )
+        if (validationError != null) {
+            cloudErrorFlow.value = "Cannot enable this legacy rule: $validationError"
+            return
+        }
         viewModelScope.launch {
             cloudRepository.saveRule(
                 ruleId = rule.id,
@@ -966,7 +1013,7 @@ class MeshViewModel(
                 actionType = rule.actionType,
                 actionTarget = rule.actionTarget,
                 actionPayload = rule.actionPayload,
-                enabled = !rule.enabled
+                enabled = nextEnabled
             )
         }
     }
@@ -1098,9 +1145,9 @@ class MeshViewModel(
             ConnectionMode.CLIENT -> state.settings.hubHost.ifBlank { "<hub-tailscale-ip>" }
         }
         return if (windows) {
-            "irm http://$host:${state.settings.httpPort}/install.ps1 | iex"
+            "Invoke-WebRequest -Uri \"http://$host:${state.settings.httpPort}/install.ps1\" -OutFile .\\hermes-mesh-install.ps1"
         } else {
-            "curl -fsSL http://$host:${state.settings.httpPort}/install.sh | bash"
+            "curl -fsSL \"http://$host:${state.settings.httpPort}/install.sh\" -o hermes-mesh-install.sh"
         }
     }
 

@@ -36,18 +36,31 @@ class PhoneHubServer(
     private var wsServer: InternalWsServer? = null
     private var httpServerSocket: ServerSocket? = null
     private var httpJob: Job? = null
+    private val authorizedClients = ConcurrentHashMap.newKeySet<WebSocket>()
     private val namedClients = ConcurrentHashMap<String, WebSocket>()
     @Volatile
     private var activeAuthToken: String = ""
 
     fun start(httpPort: Int, wsPort: Int, tailscaleIp: String?, authToken: String = "") {
         stop()
-        val bindAddress = tailscaleIp?.trim()?.takeIf { it.isNotEmpty() } ?: "0.0.0.0"
-        val bindLabel = bindAddress
-        activeAuthToken = authToken.trim()
+        val bindLabel = tailscaleIp?.trim()?.takeIf { isTailscaleIpv4(it) }
+        if (bindLabel == null) {
+            onStatusChanged(
+                TransportStatus.ERROR,
+                "Phone Hub refused to start: a valid Tailscale IPv4 address is required. It will not bind to 0.0.0.0."
+            )
+            return
+        }
+
+        val token = authToken.trim()
+        if (token.length < 32 || token.any { it.code !in 33..126 }) {
+            onStatusChanged(TransportStatus.ERROR, "Set a Phone Hub access token of at least 32 characters.")
+            return
+        }
+        activeAuthToken = token
 
         try {
-            val server = InternalWsServer(InetSocketAddress(bindAddress, wsPort)).apply {
+            val server = InternalWsServer(InetSocketAddress(bindLabel, wsPort)).apply {
                 isReuseAddr = true
                 connectionLostTimeout = 25
             }
@@ -55,9 +68,9 @@ class PhoneHubServer(
             wsServer = server
 
             httpJob = scope.launch(Dispatchers.IO) {
-                runHttpServer(httpPort, wsPort, bindAddress, bindLabel)
+                runHttpServer(httpPort, wsPort, bindLabel, bindLabel)
             }
-            onStatusChanged(TransportStatus.HOSTING, "Phone Hub · $bindLabel:$wsPort")
+            onStatusChanged(TransportStatus.HOSTING, "Phone Hub Â· $bindLabel:$wsPort")
         } catch (t: Throwable) {
             stop()
             onStatusChanged(
@@ -67,27 +80,21 @@ class PhoneHubServer(
         }
     }
 
-    fun broadcastPacket(packet: WirePacket) {
+    fun broadcastPacket(packet: WirePacket): Boolean {
+        val server = wsServer ?: return false
         val json = packetAdapter.toJson(packet)
         val target = packet.target?.trim().orEmpty()
-        if (target.isNotEmpty() && target != "@all" && target != "@room" && target.contains(",")) {
-            // Multi-select squad routing: dispatch individual targeted packets so each selected bridge responds
-            val targets = target.split(",").map { it.trim().removePrefix("@") }.filter { it.isNotEmpty() }
-            for (singleTarget in targets) {
-                val perTargetPacket = packet.copy(target = singleTarget)
-                val perJson = packetAdapter.toJson(perTargetPacket)
-                val specificConn = namedClients.entries.firstOrNull {
-                    it.key.equals(singleTarget, ignoreCase = true)
-                }?.value
-                if (specificConn != null && specificConn.isOpen) {
-                    runCatching { specificConn.send(perJson) }
-                } else {
-                    runCatching { wsServer?.broadcast(perJson) }
-                }
-            }
-            return
+        if (!packet.direct && packet.contextMode != "AGENT_DM" && target in setOf("", "@all", "@room")) {
+            return runCatching { server.broadcast(json, authorizedClients.toList())
+                true }.getOrDefault(false)
         }
-        runCatching { wsServer?.broadcast(json) }
+        return target.split(",").map { it.trim().removePrefix("@") }.distinct().map { name ->
+            namedClients.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }
+                ?.value?.takeIf { it.isOpen }?.let { conn ->
+                    runCatching { conn.send(packetAdapter.toJson(packet.copy(target = name)))
+                        true }.getOrDefault(false)
+                } ?: false
+        }.any { it }
     }
 
     fun hasConnectedClient(nickname: String): Boolean {
@@ -99,6 +106,7 @@ class PhoneHubServer(
     }
 
     fun stop() {
+        authorizedClients.clear()
         namedClients.clear()
         runCatching { httpJob?.cancel() }
         httpJob = null
@@ -109,11 +117,11 @@ class PhoneHubServer(
         onClientCountChanged(0)
     }
 
-    private suspend fun runHttpServer(httpPort: Int, wsPort: Int, bindAddress: String, displayIp: String) {
+    private suspend fun runHttpServer(httpPort: Int, wsPort: Int, displayIp: String, bindIp: String) {
         val server = try {
             ServerSocket().apply {
                 reuseAddress = true
-                bind(InetSocketAddress(bindAddress, httpPort))
+                bind(InetSocketAddress(bindIp, httpPort))
             }
         } catch (t: Throwable) {
             onStatusChanged(
@@ -147,10 +155,6 @@ class PhoneHubServer(
             val requestLine = reader.readLine() ?: return
             val rawTarget = requestLine.split(" ").getOrNull(1) ?: "/"
             val path = rawTarget.substringBefore('?')
-            val queryToken = rawTarget.substringAfter('?', "")
-                .split("&")
-                .firstOrNull { it.startsWith("token=") }
-                ?.substringAfter("token=")
             var headerToken: String? = null
             while (true) {
                 val line = reader.readLine() ?: break
@@ -165,7 +169,7 @@ class PhoneHubServer(
 
             val out = sock.getOutputStream()
             val expectedToken = activeAuthToken
-            if (expectedToken.isNotEmpty() && headerToken != expectedToken && queryToken != expectedToken) {
+            if (path in setOf("/api/messages", "/") && !tokenMatches(expectedToken, headerToken)) {
                 writeHttp(out, 401, "Unauthorized", "text/plain; charset=utf-8", "unauthorized")
                 return
             }
@@ -211,47 +215,57 @@ class PhoneHubServer(
         val header = "HTTP/1.1 $code $status\r\n" +
             "Content-Type: $contentType\r\n" +
             "Cache-Control: no-store\r\n" +
+            "X-Content-Type-Options: nosniff\r\n" +
+            "X-Frame-Options: DENY\r\n" +
+            "Referrer-Policy: no-referrer\r\n" +
+            "Cross-Origin-Resource-Policy: same-origin\r\n" +
+            "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n" +
             "Content-Length: ${bytes.size}\r\n" +
             "Connection: close\r\n\r\n"
         out.write(header.toByteArray(Charsets.UTF_8))
         out.write(bytes)
     }
 
+    private fun isTailscaleIpv4(value: String): Boolean {
+        val parts = value.split(".")
+        if (parts.size != 4) return false
+        val octets = parts.map { it.toIntOrNull() ?: return false }
+        return octets.all { it in 0..255 } &&
+            octets[0] == 100 && octets[1] in 64..127
+    }
+
+    private fun tokenMatches(expected: String, provided: String?): Boolean =
+        expected.isNotEmpty() && provided != null && java.security.MessageDigest.isEqual(
+            expected.toByteArray(Charsets.UTF_8), provided.toByteArray(Charsets.UTF_8)
+        )
+
     private inner class InternalWsServer(address: InetSocketAddress) : WebSocketServer(address) {
         override fun onOpen(conn: WebSocket, handshake: ClientHandshake) {
             val expectedToken = activeAuthToken
-            if (expectedToken.isNotEmpty()) {
-                val descriptor = handshake.resourceDescriptor ?: ""
-                val queryToken = descriptor.substringAfter('?', "")
-                    .split("&")
-                    .firstOrNull { it.startsWith("token=") }
-                    ?.substringAfter("token=")
-                val authHeader = handshake.getFieldValue("Authorization").trim()
-                val bearerToken = if (authHeader.startsWith("Bearer ", ignoreCase = true)) {
-                    authHeader.substring(7).trim()
-                } else {
-                    null
-                }
-                if (queryToken != expectedToken && bearerToken != expectedToken) {
-                    conn.close(1008, "Unauthorized")
-                    return
-                }
+            val authHeader = handshake.getFieldValue("Authorization").trim()
+            if (!tokenMatches(expectedToken, authHeader.takeIf { it.startsWith("Bearer ") }?.substring(7))) {
+                conn.close(1008, "Unauthorized")
+                return
             }
+            authorizedClients.add(conn)
             onClientCountChanged(connections.size)
         }
 
         override fun onClose(conn: WebSocket, code: Int, reason: String, remote: Boolean) {
+            authorizedClients.remove(conn)
             namedClients.entries.removeIf { it.value == conn }
             onClientCountChanged(connections.size)
         }
 
         override fun onMessage(conn: WebSocket, message: String) {
+            if (conn !in authorizedClients) return
             val packet = runCatching { packetAdapter.fromJson(message) }.getOrNull() ?: return
             if (packet.type.equals("presence", ignoreCase = true) && !packet.name.isNullOrBlank()) {
                 namedClients[packet.name.trim()] = conn
             }
             onPacketReceived(packet)
-            broadcast(message)
+            if (!packet.type.equals("presence", ignoreCase = true)) broadcastPacket(packet)
+            else broadcast(message, authorizedClients.toList())
         }
 
         override fun onError(conn: WebSocket?, ex: Exception) {
@@ -282,12 +296,14 @@ class PhoneHubServer(
         </head>
         <body>
           <div class="card">
-            <h1>HERMES MESH · PHONE HUB LIVE</h1>
+            <h1>HERMES MESH Â· PHONE HUB LIVE</h1>
             <p>HTTP history &amp; auto-installer active on port $httpPort. WebSocket mesh active on port $wsPort.</p>
             <p><strong>Linux / macOS one-line install &amp; join:</strong></p>
-            <code>curl -fsSL http://$ip:$httpPort/install.sh | bash</code>
+            <code>curl -fsSL http://$ip:$httpPort/install.sh -o hermes-mesh-install.sh</code>
+            <p>Inspect the downloaded script before running it with bash.</p>
             <p><strong>Windows PowerShell one-line install &amp; join:</strong></p>
-            <code>irm http://$ip:$httpPort/install.ps1 | iex</code>
+            <code>Invoke-WebRequest http://$ip:$httpPort/install.ps1 -OutFile .\\hermes-mesh-install.ps1</code>
+            <p>Inspect the downloaded script before running it in PowerShell.</p>
           </div>
         </body>
         </html>
@@ -369,7 +385,9 @@ class PhoneHubServer(
             return f"[bridge:{NAME}] timed out waiting for Hermes CLI."
 
         async def listen():
-            async with websockets.connect(CHAT_URL, ping_interval=20, ping_timeout=30) as ws:
+            token = os.environ.get("HERMES_CHAT_TOKEN", "").strip()
+            headers = {"Authorization": "Bearer " + token} if token else None
+            async with websockets.connect(CHAT_URL, additional_headers=headers, ping_interval=20, ping_timeout=30) as ws:
                 await ws.send(json.dumps({
                     "type": "presence",
                     "name": NAME,

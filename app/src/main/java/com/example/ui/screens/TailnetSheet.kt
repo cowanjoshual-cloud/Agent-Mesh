@@ -88,6 +88,7 @@ fun TailnetSheet(
     var operatorName by remember(state.settings.operatorName) {
         mutableStateOf(state.settings.operatorName)
     }
+    var hubToken by remember(state.settings.hubToken) { mutableStateOf(state.settings.hubToken) }
     var hubHost by remember(state.settings.hubHost) {
         mutableStateOf(state.settings.hubHost)
     }
@@ -208,18 +209,33 @@ fun TailnetSheet(
                 )
             }
 
+            OutlinedTextField(
+                value = hubToken,
+                onValueChange = { hubToken = it },
+                label = { Text("Room access token") },
+                supportingText = { Text("Phone Hub hosting requires a token of at least 32 characters.") },
+                singleLine = true,
+                visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth()
+            )
+
             if (selectedMode == ConnectionMode.CLIENT) {
                 OutlinedTextField(
                     value = hubHost,
                     onValueChange = { hubHost = it },
-                    label = { Text("Computer Name on Tailscale") },
-                    placeholder = { Text("e.g. thinkstation-p920 or 100.x.y.z") },
+                    label = { Text("Room hosts on Tailscale") },
+                    placeholder = { Text("Primary, then fallback hosts separated by commas") },
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("hub_host_input")
                 )
             } else {
+                Text(
+                    text = "Installer commands download scripts only. Inspect each file before running it.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -228,7 +244,7 @@ fun TailnetSheet(
                         onClick = {
                             val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             cb.setPrimaryClip(ClipData.newPlainText("Linux installer", buildOneLineInstaller(false)))
-                            onShowToast("Copied Linux/macOS 1-line installer")
+                            onShowToast("Copied Linux/macOS installer download command")
                         },
                         modifier = Modifier.weight(1f)
                     ) {
@@ -240,7 +256,7 @@ fun TailnetSheet(
                         onClick = {
                             val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             cb.setPrimaryClip(ClipData.newPlainText("Windows installer", buildOneLineInstaller(true)))
-                            onShowToast("Copied Windows PowerShell installer")
+                            onShowToast("Copied Windows installer download command")
                         },
                         modifier = Modifier.weight(1f)
                     ) {
@@ -379,6 +395,7 @@ fun TailnetSheet(
                             connectionMode = selectedMode,
                             operatorName = operatorName.ifBlank { "Josh" },
                             hubHost = hubHost.trim(),
+                            hubToken = hubToken.trim(),
                             tailscaleApiKey = tailscaleApiKey.trim()
                         )
                     }
