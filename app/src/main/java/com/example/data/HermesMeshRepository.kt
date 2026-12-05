@@ -763,7 +763,7 @@ class HermesMeshRepository(
         val cfg = settings.value
         val (resolvedTarget, cleanBody) = parseInlineMention(trimmed, selectedTarget)
         val nowSec = System.currentTimeMillis() / 1000L
-        val msgId = "m_${UUID.randomUUID().toString().take(8)}"
+        val msgId = "m_${UUID.randomUUID()}"
 
         val packet = WirePacket(
             sender = senderOverride ?: cfg.operatorName,
@@ -787,12 +787,9 @@ class HermesMeshRepository(
 
         if (sent) {
             handleIncomingPacket(packet, fromLocalSend = senderOverride == null)
-            dispatchHttpHermesFallback(
-                packet = packet,
-                resolvedTarget = resolvedTarget,
-                cleanBody = cleanBody,
-                cfg = cfg
-            )
+            if (cfg.connectionMode == ConnectionMode.PHONE_HUB) {
+                dispatchHttpHermesFallback(packet, resolvedTarget, cleanBody, cfg)
+            }
         }
         return sent
     }
@@ -963,6 +960,15 @@ class HermesMeshRepository(
             "presence" -> {
                 val name = packet.name?.trim().orEmpty()
                 val host = packet.host?.trim().orEmpty()
+                if (packet.online == false) {
+                    findSlotByNickname(name)?.let { slot ->
+                        _runtimeStates.update { states ->
+                            states + (slot.slotIndex to (states[slot.slotIndex] ?: AgentRuntimeState(slot.slotIndex))
+                                .copy(isOnline = false, isWorking = false))
+                        }
+                    }
+                    return
+                }
                 if (name.isNotEmpty() && !name.equals(settings.value.operatorName, ignoreCase = true)) {
                     markSlotOnlineFromPresence(name, host, packet.deviceLabel)
                 }

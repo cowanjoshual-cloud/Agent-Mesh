@@ -4,7 +4,7 @@
 
 Tailscale provides network reachability and an encrypted tailnet path. Binding a listener to a Tailscale address reduces exposure, but it does not authenticate the application-level device or authorize an operation. A connected tailnet peer is not automatically a trusted Hermes Mesh node.
 
-The current Android Phone Hub transport is still a prototype: its HTTP history/installer routes and WebSocket accept unauthenticated clients, and the client uses plain HTTP and `ws://`. Do not expose these ports outside a trusted development environment. Do not treat a nickname, hostname, IP address, presence packet or successful TCP probe as identity.
+The Android Phone Hub requires a configured shared bearer token for room history and WebSocket connections. Installer downloads are available on the bound Tailscale address. HTTP and WebSocket traffic to the Phone Hub travels inside the tailnet. Do not expose these ports outside a trusted development environment. Do not treat a nickname, hostname, IP address, presence packet or successful TCP probe as identity.
 
 ## Authority and roles
 
@@ -84,7 +84,7 @@ Not yet implemented:
 - signed event envelopes and durable per-device sequence/replay checks
 - approval inbox, policy gateway and append-only security audit UI
 
-Until these items are implemented and tested, the Phone Hub transport must be treated as an unauthenticated prototype even when it is reachable only over Tailscale.
+The shared room token authenticates access to the Phone Hub, but does not identify individual devices or authorize privileged actions. Keep room access limited to trusted tailnet clients until device enrollment and scoped permissions are available.
 
 ## Security test requirements
 

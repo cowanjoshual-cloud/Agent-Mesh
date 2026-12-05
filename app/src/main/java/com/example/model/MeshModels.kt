@@ -77,6 +77,7 @@ data class WirePacket(
     val deviceLabel: String? = null,
     val resetContext: Boolean? = null,
     val direct: Boolean = false,
+    val online: Boolean? = null,
     @com.squareup.moshi.Json(name = "to_node") val toNode: String? = null,
     @com.squareup.moshi.Json(name = "from_node") val fromNode: String? = null
 )

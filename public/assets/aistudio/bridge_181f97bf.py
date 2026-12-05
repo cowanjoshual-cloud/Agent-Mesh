@@ -183,6 +183,7 @@ class Bridge:
                     "sender": self.name,
                     "target": message["sender"] if direct else "@all",
                     **({"direct": True, "to_node": message["from_node"]} if direct else {}),
+                    **{key: message[key] for key in ("threadId", "contextMode", "participants") if key in message},
                     "body": reply[:8192],
                     "ts": int(time.time()),
                 })

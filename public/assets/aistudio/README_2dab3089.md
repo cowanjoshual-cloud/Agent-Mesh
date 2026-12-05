@@ -68,19 +68,31 @@ python bridge_181f97bf.py hermes-home
   host sends the message only to the recipient's host, which delivers it to
   the recipient's active connection. Replies travel the same way. Direct
   messages never enter shared history. If delivery cannot be confirmed, the
-  browser shows an error and preserves the draft when its composer is empty.
-- Public messages are pulled from peers every two seconds while they are
-  reachable. Each host persists its most recent 1,000 room messages and peers
-  exchange the latest 200. A message that had no time to reach another host
-  can become available again when its original host returns. DMs require both
-  endpoints to be online and have no offline mailbox.
+  browser keeps the draft until the room acknowledges it. A DM acknowledgment
+  confirms the recipient socket accepted the send, not that a person read it.
+  DMs require both endpoints to be online and have no offline mailbox.
+- Public messages are pulled from peers about every two seconds. Hosts retain
+  the latest 1,000 received room events and exchange up to 200 events per page.
+  Each host saves its cursor for each peer across restarts. The room server logs
+  a warning if retention or a rebuilt peer database breaks continuity. Upgrade
+  all hosts for paged catch-up; older hosts still serve their latest 200.
+- The bridge processes one Hermes request at a time with a bounded in-memory
+  queue. A reconnect does not cancel the current inference. Queued replies are
+  lost if the bridge process exits, and a full queue drops new requests with a
+  log message.
 - To add another host, give it a unique name and configure its peer entries and
   the matching entries on the existing hosts. Restart the room processes to
   load the new configuration. There is no fixed node count. The number of
   peer connections and pair tokens grows with the number of hosts.
-- The Android app's existing Phone Hub and Jarvis use a separate transport. The
-  desktop host exposes its public peer directory at /api/hosts for that app to
-  adopt when its transport is updated.
+- On Android, use **Join Computer** and enter the primary host followed by
+  fallback hostnames separated by commas. Use the same HTTP and WebSocket port
+  configuration on each listed host. Android rotates through the list after a
+  disconnect. Desktop room hosting and the Android Phone Hub remain separate
+  services. They do not replicate history into one another.
+- To host on Android, set a private room access token of at least 32 characters
+  in the Tailnet settings, and provide the same token to the clients you trust.
+  The Python bridge takes the token from HERMES_CHAT_TOKEN. Keep it out of URLs,
+  installer scripts, logs, and source control.
 
 ## Verification
 

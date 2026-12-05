@@ -311,12 +311,23 @@ class MeshViewModel(
                 val packet = event.packet
                 val sender = packet.sender?.trim().orEmpty()
                 val body = packet.body ?: return@collect
-                val threadId = packet.threadId?.takeIf { it.isNotBlank() } ?: activeThreadIdFlow.value
+                val configuredThread = packet.threadId?.takeIf { id -> threadsFlow.value.any { it.id == id } }
+                val isDirect = packet.direct || packet.contextMode == ThreadMode.AGENT_DM.name
+                val threadId = configuredThread ?: if (isDirect) {
+                    activeThreadIdFlow.value.takeIf { id ->
+                        threadsFlow.value.any { thread ->
+                            thread.id == id && thread.resolvedMode() == ThreadMode.AGENT_DM &&
+                                thread.participants.any { it.equals(sender, ignoreCase = true) }
+                        }
+                    } ?: return@collect
+                } else {
+                    DEFAULT_ALL_HANDS_THREAD_ID
+                }
                 val msgId = packet.id?.takeIf { it.isNotBlank() }
                     ?: "pkt_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
 
                 val thread = threadsFlow.value.firstOrNull { it.id == threadId }
-                val msgType = if (thread?.resolvedMode() == ThreadMode.AGENT_DM) {
+                val msgType = if (isDirect || thread?.resolvedMode() == ThreadMode.AGENT_DM) {
                     MessageType.AGENT_DM.name
                 } else {
                     MessageType.REPLY.name
@@ -356,7 +367,8 @@ class MeshViewModel(
                     thread.resolvedMode() == ThreadMode.AGENT_DM &&
                     !thread.paused &&
                     thread.autoRelayTurns > 0 &&
-                    thread.participants.size >= 2
+                    thread.participants.size >= 2 &&
+                    thread.participants.any { it.equals(sender, ignoreCase = true) }
                 ) {
                     val nextPeer = thread.participants.firstOrNull { !it.equals(sender, ignoreCase = true) }
                     if (nextPeer != null) {
@@ -381,8 +393,7 @@ class MeshViewModel(
                     !sender.equals(meshRepository.settings.value.operatorName, ignoreCase = true) &&
                     !sender.equals("Jarvis", ignoreCase = true)
                 ) {
-                    val recentSummary = activeMessagesFlow.value.takeLast(10)
-                        .joinToString("\\n") { "${it.sender} -> ${it.target}: ${it.body.take(140)}" }
+                    val recentSummary = "$sender: ${body.take(1000)}"
                     autonomousEvaluation = viewModelScope.launch {
                         evaluateJarvisAutonomous(
                             operatorName = meshRepository.settings.value.operatorName,

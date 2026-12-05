@@ -87,6 +87,8 @@
   let nextHost = 0;
   let selectedRecipient = null;
   let pending = null;
+  let retry = null;
+  let acknowledgmentTimer;
 
   const MSGS = [];
   const seenMessages = new Set();
@@ -171,6 +173,20 @@
     }
   }
 
+  function finishSend(accepted) {
+    if (!pending) return;
+    clearTimeout(acknowledgmentTimer);
+    if (accepted) {
+      input.value = '';
+      retry = null;
+    } else {
+      retry = pending;
+    }
+    pending = null;
+    input.readOnly = false;
+    send.disabled = ws?.readyState !== WebSocket.OPEN;
+  }
+
   function connect(){
     const url = urls[nextHost++ % urls.length];
     host.textContent = `Connecting to ${new URL(url).host}.`;
@@ -187,18 +203,11 @@
       let message;
       try { message = JSON.parse(data); } catch { return; }
       if (message.type === 'accepted') {
-        if (pending?.id === message.client_id) {
-          if (input.value.trim() === pending.body) input.value = '';
-          pending = null;
-          send.disabled = false;
-        }
+        if (pending?.id === message.client_id) finishSend(true);
       } else if (message.type === 'presence') updatePresence(message);
       else if (message.type === 'history') message.messages.forEach(appendMessage);
       else if (message.type === 'delivery_error'){
-        if (pending?.id === message.client_id) {
-          pending = null;
-          send.disabled = false;
-        }
+        if (pending?.id === message.client_id) finishSend(false);
         if (!input.value && message.draft && message.target && message.to_node) {
           selectedRecipient = JSON.stringify([message.to_node, message.target]);
           if (!Array.from(toSel.options).some(o => o.value === selectedRecipient)) {
@@ -213,10 +222,7 @@
     socket.onclose = () => {
       clearTimeout(timeout);
       send.disabled = true;
-      if (pending) {
-        if (!input.value) input.value = pending.body;
-        pending = null;
-      }
+      finishSend(false);
       for (const key of Object.keys(presences)) delete presences[key];
       toSel.replaceChildren(new Option('Room', '@room'));
       if (selectedRecipient) {
@@ -241,8 +247,16 @@
       host.textContent = 'The DM recipient is offline.';
       return;
     }
-    const id = Array.from(crypto.getRandomValues(new Uint32Array(4)), value => value.toString(16)).join('-');
-    pending = {id, body};
+    const recipient = selectedRecipient;
+    const id = retry?.body === body && retry.recipient === recipient
+      ? retry.id
+      : Array.from(crypto.getRandomValues(new Uint32Array(4)), value => value.toString(16)).join('-');
+    pending = {id, body, recipient};
+    input.readOnly = true;
+    acknowledgmentTimer = setTimeout(() => {
+      finishSend(false);
+      host.textContent = 'Delivery unconfirmed. Your draft is ready to retry.';
+    }, 12000);
     ws.send(JSON.stringify(person
       ? {id, type:'chat', target:person.name, to_node:person.node, direct:true, body}
       : {id, type:'chat', target:'@all', body}));

@@ -11,6 +11,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -51,8 +52,16 @@ class MeshTransportClient(
         stop()
         val cleanToken = authToken.trim()
         val hosts = hubHost.split(',').mapNotNull { value ->
-            value.trim().takeIf { it.matches(Regex("[A-Za-z0-9.-]+")) }
-        }.distinct()
+            val clean = value.trim()
+            if (clean.isEmpty()) return@mapNotNull null
+            val withScheme = when {
+                clean.startsWith("wss://") -> "https://" + clean.removePrefix("wss://")
+                clean.startsWith("ws://") -> "http://" + clean.removePrefix("ws://")
+                "://" in clean -> clean
+                else -> "http://$clean"
+            }
+            withScheme.toHttpUrlOrNull()?.takeIf { it.username.isEmpty() && it.password.isEmpty() }
+        }.distinctBy { it.scheme to it.host }
         if (hosts.isEmpty()) {
             onStatusChanged(TransportStatus.DISCONNECTED, "Tap to connect to a room")
             return
@@ -64,22 +73,22 @@ class MeshTransportClient(
             while (isActive && shouldRun) {
                 val host = hosts[nextHost]
                 nextHost = (nextHost + 1) % hosts.size
-                onStatusChanged(TransportStatus.CONNECTING, "Connecting to $host:$wsPortâ€¦")
+                onStatusChanged(TransportStatus.CONNECTING, "Connecting to ${host.host}:$wsPortâ€¦")
                 fetchHistory(host, httpPort, cleanToken)
                 val connected = openSocketAndWait(host, wsPort, operatorName, cleanToken)
                 if (!shouldRun) break
                 if (connected) {
                     backoffMs = 1500L
                 }
-                onStatusChanged(TransportStatus.CONNECTING, "Reconnecting to $host:$wsPortâ€¦")
+                onStatusChanged(TransportStatus.CONNECTING, "Reconnecting to ${host.host}:$wsPortâ€¦")
                 delay(kotlin.random.Random.nextLong(backoffMs, backoffMs + 500))
                 backoffMs = (backoffMs * 2).coerceAtMost(10_000L)
             }
         }
     }
 
-    private fun fetchHistory(host: String, httpPort: Int, authToken: String) {
-        val url = "http://$host:$httpPort/api/messages"
+    private fun fetchHistory(host: okhttp3.HttpUrl, httpPort: Int, authToken: String) {
+        val url = host.newBuilder().port(httpPort).encodedPath("/api/messages").query(null).fragment(null).build()
         val requestBuilder = Request.Builder().url(url).get()
         if (authToken.isNotEmpty()) {
             requestBuilder.header("Authorization", "Bearer $authToken")
@@ -99,14 +108,14 @@ class MeshTransportClient(
     }
 
     private suspend fun openSocketAndWait(
-        host: String,
+        host: okhttp3.HttpUrl,
         wsPort: Int,
         operatorName: String,
         authToken: String
     ): Boolean {
         val signal = kotlinx.coroutines.CompletableDeferred<Boolean>()
         var didOpen = false
-        val wsUrl = "ws://$host:$wsPort/ws"
+        val wsUrl = host.newBuilder().port(wsPort).encodedPath("/ws").query(null).fragment(null).build()
         val requestBuilder = Request.Builder().url(wsUrl)
         if (authToken.isNotEmpty()) {
             requestBuilder.header("Authorization", "Bearer $authToken")

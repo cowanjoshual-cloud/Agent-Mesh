@@ -108,6 +108,7 @@ class PhoneHubServer(
     fun stop() {
         authorizedClients.clear()
         namedClients.clear()
+        activeAuthToken = ""
         runCatching { httpJob?.cancel() }
         httpJob = null
         runCatching { httpServerSocket?.close() }
@@ -260,12 +261,26 @@ class PhoneHubServer(
         override fun onMessage(conn: WebSocket, message: String) {
             if (conn !in authorizedClients) return
             val packet = runCatching { packetAdapter.fromJson(message) }.getOrNull() ?: return
-            if (packet.type.equals("presence", ignoreCase = true) && !packet.name.isNullOrBlank()) {
-                namedClients[packet.name.trim()] = conn
+            if (packet.type.equals("presence", ignoreCase = true)) {
+                val name = packet.name?.trim()?.takeIf { it.isNotEmpty() && it.length <= 80 } ?: return
+                synchronized(namedClients) {
+                    if (namedClients.any { (existing, socket) ->
+                            existing.equals(name, ignoreCase = true) && socket != conn && socket.isOpen
+                        }) {
+                        conn.close(1008, "Name already in use")
+                        return
+                    }
+                    namedClients.entries.removeIf { it.value == conn }
+                    namedClients[name] = conn
+                }
+                onPacketReceived(packet)
+                broadcast(message, authorizedClients.toList())
+                return
             }
-            onPacketReceived(packet)
-            if (!packet.type.equals("presence", ignoreCase = true)) broadcastPacket(packet)
-            else broadcast(message, authorizedClients.toList())
+            val sender = namedClients.entries.firstOrNull { it.value == conn }?.key ?: return
+            val attributed = packet.copy(sender = sender)
+            onPacketReceived(attributed)
+            broadcastPacket(attributed)
         }
 
         override fun onError(conn: WebSocket?, ex: Exception) {
