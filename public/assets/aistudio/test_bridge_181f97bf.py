@@ -1,6 +1,9 @@
+import asyncio
 import importlib.util
+import json
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 BRIDGE_PATH = Path(__file__).with_name("bridge_181f97bf.py")
@@ -81,6 +84,49 @@ class BridgeTests(unittest.TestCase):
             bridge.hermes_command(prompt, model="configured-model"),
         )
 
+
+
+class BridgeQueueTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unsent_reply_can_be_sent_on_reconnected_socket(self):
+        client = bridge.Bridge("hermes-greenhouse")
+        client.jobs = asyncio.Queue(2)
+        client.outbox = asyncio.Queue(2)
+        client.pending_reply = None
+        received = []
+
+        class DownSocket:
+            async def send(self, raw):
+                raise OSError("disconnected")
+
+        class ReconnectedSocket:
+            async def send(self, raw):
+                received.append(json.loads(raw))
+
+        with patch.object(bridge, "hermes_reply", return_value="answer"):
+            worker = asyncio.create_task(client._answer())
+            try:
+                await client.jobs.put(({
+                    "body": "question", "direct": True, "from_node": "home",
+                    "sender": "operator", "threadId": "greenhouse-dm",
+                }, ""))
+                with self.assertRaises(OSError):
+                    await asyncio.wait_for(client._send_replies(DownSocket()), 2)
+                reply_id = client.pending_reply["id"]
+                sender = asyncio.create_task(client._send_replies(ReconnectedSocket()))
+                try:
+                    await asyncio.wait_for(client.outbox.join(), 2)
+                finally:
+                    sender.cancel()
+                    await asyncio.gather(sender, return_exceptions=True)
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+        self.assertEqual(1, len(received))
+        self.assertEqual(reply_id, received[0]["id"])
+        self.assertEqual("greenhouse-dm", received[0]["threadId"])
+        self.assertEqual("home", received[0]["to_node"])
+        self.assertTrue(received[0]["direct"])
 
 
 if __name__ == "__main__":

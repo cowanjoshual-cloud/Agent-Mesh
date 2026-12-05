@@ -568,10 +568,11 @@ class HermesMeshRepository(
 
     private fun startTransport(cfg: TailnetSettings, forceRestart: Boolean = false) {
         val tailnetIp = tailscaleLink.value.tailscaleIpv4
+        val token = if (cfg.connectionMode == ConnectionMode.CLIENT) cfg.roomClientToken else cfg.hubToken
         if (!forceRestart &&
             lastStartedMode == cfg.connectionMode &&
             lastStartedHost == cfg.hubHost &&
-            lastStartedToken == cfg.hubToken &&
+            lastStartedToken == token &&
             lastStartedTailnetIp == tailnetIp &&
             lastStartedHttpPort == cfg.httpPort &&
             lastStartedWsPort == cfg.wsPort
@@ -580,7 +581,7 @@ class HermesMeshRepository(
         }
         lastStartedMode = cfg.connectionMode
         lastStartedHost = cfg.hubHost
-        lastStartedToken = cfg.hubToken
+        lastStartedToken = token
         lastStartedTailnetIp = tailnetIp
         lastStartedHttpPort = cfg.httpPort
         lastStartedWsPort = cfg.wsPort
@@ -595,7 +596,7 @@ class HermesMeshRepository(
                     httpPort = cfg.httpPort,
                     wsPort = cfg.wsPort,
                     operatorName = cfg.operatorName,
-                    authToken = cfg.hubToken
+                    authToken = token
                 )
             }
 
@@ -789,7 +790,7 @@ class HermesMeshRepository(
         }
 
         if (sent) {
-            handleIncomingPacket(packet, fromLocalSend = senderOverride == null)
+            handleIncomingPacket(packet, fromLocalSend = true)
             if (cfg.connectionMode == ConnectionMode.PHONE_HUB) {
                 dispatchHttpHermesFallback(packet, resolvedTarget, cleanBody, cfg)
             }

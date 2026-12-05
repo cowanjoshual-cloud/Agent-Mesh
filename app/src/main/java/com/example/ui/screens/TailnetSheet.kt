@@ -89,6 +89,7 @@ fun TailnetSheet(
         mutableStateOf(state.settings.operatorName)
     }
     var hubToken by remember(state.settings.hubToken) { mutableStateOf(state.settings.hubToken) }
+    var roomClientToken by remember(state.settings.roomClientToken) { mutableStateOf(state.settings.roomClientToken) }
     var hubHost by remember(state.settings.hubHost) {
         mutableStateOf(state.settings.hubHost)
     }
@@ -209,11 +210,15 @@ fun TailnetSheet(
                 )
             }
 
+            val joiningRoom = selectedMode == ConnectionMode.CLIENT
             OutlinedTextField(
-                value = hubToken,
-                onValueChange = { hubToken = it },
-                label = { Text("Room access token") },
-                supportingText = { Text("Phone Hub hosting requires a token of at least 32 characters.") },
+                value = if (joiningRoom) roomClientToken else hubToken,
+                onValueChange = { if (joiningRoom) roomClientToken = it else hubToken = it },
+                label = { Text(if (joiningRoom) "Room access token (optional)" else "Phone Hub access token") },
+                supportingText = {
+                    Text(if (joiningRoom) "Enter a token only if the room host requires one."
+                        else "Use at least 32 characters.")
+                },
                 singleLine = true,
                 visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
                 modifier = Modifier.fillMaxWidth()
@@ -396,6 +401,7 @@ fun TailnetSheet(
                             operatorName = operatorName.ifBlank { "Josh" },
                             hubHost = hubHost.trim(),
                             hubToken = hubToken.trim(),
+                            roomClientToken = roomClientToken.trim(),
                             tailscaleApiKey = tailscaleApiKey.trim()
                         )
                     }

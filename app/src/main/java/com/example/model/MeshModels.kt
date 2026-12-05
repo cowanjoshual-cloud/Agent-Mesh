@@ -124,6 +124,7 @@ data class TailnetSettings(
     val operatorName: String = "Josh",
     val hubHost: String = "",
     val hubToken: String = "",
+    val roomClientToken: String = "",
     val httpPort: Int = 8123,
     val wsPort: Int = 8124,
     val pingIntervalSec: Int = 15,

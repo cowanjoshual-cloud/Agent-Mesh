@@ -38,6 +38,7 @@ class TailnetPreferences(private val context: Context) {
     private object Keys {
         val CONNECTION_MODE = stringPreferencesKey("connection_mode")
         val OPERATOR_NAME = stringPreferencesKey("operator_name")
+        val ROOM_CLIENT_TOKEN = stringPreferencesKey("room_client_token")
         val HUB_TOKEN = stringPreferencesKey("hub_token")
         val HUB_HOST = stringPreferencesKey("hub_host")
         val HTTP_PORT = intPreferencesKey("http_port")
@@ -103,6 +104,9 @@ class TailnetPreferences(private val context: Context) {
             prefs[Keys.HUB_HOST] = updated.hubHost.trim()
             if (current.hubToken != updated.hubToken) {
                 prefs[Keys.HUB_TOKEN] = TailnetSecretCipher.encrypt(updated.hubToken.trim().take(256))
+            }
+            if (current.roomClientToken != updated.roomClientToken) {
+                prefs[Keys.ROOM_CLIENT_TOKEN] = TailnetSecretCipher.encrypt(updated.roomClientToken.trim().take(256))
             }
             prefs[Keys.HTTP_PORT] = updated.httpPort.coerceIn(1024, 65535)
             prefs[Keys.WS_PORT] = updated.wsPort.coerceIn(1024, 65535)
