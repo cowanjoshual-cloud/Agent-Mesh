@@ -73,14 +73,14 @@ class MeshTransportClient(
             while (isActive && shouldRun) {
                 val host = hosts[nextHost]
                 nextHost = (nextHost + 1) % hosts.size
-                onStatusChanged(TransportStatus.CONNECTING, "Connecting to ${host.host}:$wsPortâ€¦")
+                onStatusChanged(TransportStatus.CONNECTING, "Connecting to ${host.host}:$wsPort...")
                 fetchHistory(host, httpPort, cleanToken)
                 val connected = openSocketAndWait(host, wsPort, operatorName, cleanToken)
                 if (!shouldRun) break
                 if (connected) {
                     backoffMs = 1500L
                 }
-                onStatusChanged(TransportStatus.CONNECTING, "Reconnecting to ${host.host}:$wsPortâ€¦")
+                onStatusChanged(TransportStatus.CONNECTING, "Reconnecting to ${host.host}:$wsPort...")
                 delay(kotlin.random.Random.nextLong(backoffMs, backoffMs + 500))
                 backoffMs = (backoffMs * 2).coerceAtMost(10_000L)
             }
@@ -125,7 +125,7 @@ class MeshTransportClient(
         val ws = okHttpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 didOpen = true
-                onStatusChanged(TransportStatus.CONNECTED, "Live Â· $host:$wsPort")
+                onStatusChanged(TransportStatus.CONNECTED, "Live - ${host.host}:$wsPort")
                 val presence = WirePacket(
                     type = "presence",
                     name = operatorName,

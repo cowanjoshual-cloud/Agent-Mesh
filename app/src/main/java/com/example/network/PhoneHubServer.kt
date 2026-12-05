@@ -70,7 +70,7 @@ class PhoneHubServer(
             httpJob = scope.launch(Dispatchers.IO) {
                 runHttpServer(httpPort, wsPort, bindLabel, bindLabel)
             }
-            onStatusChanged(TransportStatus.HOSTING, "Phone Hub Â· $bindLabel:$wsPort")
+            onStatusChanged(TransportStatus.HOSTING, "Phone Hub · $bindLabel:$wsPort")
         } catch (t: Throwable) {
             stop()
             onStatusChanged(
@@ -311,7 +311,7 @@ class PhoneHubServer(
         </head>
         <body>
           <div class="card">
-            <h1>HERMES MESH Â· PHONE HUB LIVE</h1>
+            <h1>HERMES MESH · PHONE HUB LIVE</h1>
             <p>HTTP history &amp; auto-installer active on port $httpPort. WebSocket mesh active on port $wsPort.</p>
             <p><strong>Linux / macOS one-line install &amp; join:</strong></p>
             <code>curl -fsSL http://$ip:$httpPort/install.sh -o hermes-mesh-install.sh</code>
