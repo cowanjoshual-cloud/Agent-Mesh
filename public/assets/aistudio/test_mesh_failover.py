@@ -163,5 +163,28 @@ class JournalTests(unittest.TestCase):
         self.assertTrue(journal.peer_page(second["cursor"], "previous-database")["gap"])
 
 
+    def test_receiver_resumes_persisted_peer_cursor_after_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with_source = Journal(Path(directory) / "source.db")
+            receiver_path = Path(directory) / "receiver.db"
+            receiver = Journal(receiver_path)
+            try:
+                for index in range(4):
+                    with_source.add({"id": str(index), "ts": index, "body": str(index)})
+                page = with_source.peer_page(0, "", limit=2)
+                self.assertEqual(2, page["remaining"])
+                receiver.apply_peer_page(page["messages"], "peer:source", [page["cursor"], page["epoch"]])
+                receiver.db.close()
+                receiver = Journal(receiver_path)
+                cursor, epoch = receiver.load_state("peer:source")
+                remaining = with_source.peer_page(cursor, epoch, limit=2)
+                self.assertEqual(["2", "3"], [event["id"] for event in remaining["messages"]])
+                self.assertFalse(remaining["gap"])
+                self.assertEqual(0, remaining["remaining"])
+            finally:
+                receiver.db.close()
+                with_source.db.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -97,7 +97,7 @@ class Journal:
 
     def peer_page(self, after, epoch, limit=200):
         current_epoch = self.load_state("journal_id")
-        floor = self.db.execute("SELECT MIN(seq) FROM relay").fetchone()[0]
+        floor, tail = self.db.execute("SELECT MIN(seq), MAX(seq) FROM relay").fetchone()
         reset = bool(epoch and epoch != current_epoch)
         if reset:
             after = 0
@@ -108,7 +108,8 @@ class Journal:
         messages = [json.loads(payload) for _, payload in rows[:limit]]
         cursor = rows[min(len(rows), limit) - 1][0] if rows else after
         return {"messages": messages, "cursor": cursor, "epoch": current_epoch,
-                "more": len(rows) > limit, "gap": reset or (floor is not None and after < floor - 1)}
+                "more": len(rows) > limit, "remaining": max(0, (tail or cursor) - cursor),
+                "gap": reset or (floor is not None and after < floor - 1)}
 
     def add(self, message):
         with self.db:

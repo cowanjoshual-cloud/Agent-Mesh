@@ -82,7 +82,8 @@ class Room:
                     break
             else:
                 LOG.info("History catch-up for %s will continue in the next sync round", name)
-            LOG.debug("Peer %s journal cursor %s; visible participants %s", name, cursor, len(presence))
+            LOG.debug("Peer %s cursor %s; events behind %s; visible participants %s",
+                      name, cursor, snapshot.get("remaining", "unknown"), len(presence))
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             presence = {}
 
