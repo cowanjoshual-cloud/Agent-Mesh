@@ -84,7 +84,7 @@ Not yet implemented:
 - signed event envelopes and durable per-device sequence/replay checks
 - approval inbox, policy gateway and append-only security audit UI
 
-The shared room token authenticates access to the Phone Hub, but does not identify individual devices or authorize privileged actions. Keep room access limited to trusted tailnet clients until device enrollment and scoped permissions are available.
+The shared room token authenticates access to the Phone Hub, but does not identify individual devices or authorize privileged actions. Desktop room DMs require per-participant credentials configured consistently across room hosts; those credentials address room identity and are separate from device enrollment. Keep room access limited to trusted tailnet clients until device enrollment and scoped permissions are available.
 
 ## Security test requirements
 

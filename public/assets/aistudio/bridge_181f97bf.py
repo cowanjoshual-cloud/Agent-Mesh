@@ -196,7 +196,7 @@ class Bridge:
         while True:
             if self.pending_reply is None:
                 self.pending_reply = await self.outbox.get()
-            await ws.send(json.dumps(self.pending_reply))
+            await ws.send(json.dumps(self.pending_reply, ensure_ascii=False))
             self.pending_reply = None
             self.outbox.task_done()
 

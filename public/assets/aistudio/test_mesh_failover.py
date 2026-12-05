@@ -109,16 +109,17 @@ class MeshIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await receive(fourth, lambda m: m.get("type") == "delivery_error")
 
             await rooms["home"].sync_peer("greenhouse", rooms["home"].peers["greenhouse"])
-            await operator.send(json.dumps({"target": "hermes-greenhouse", "body": "pair only",
-                                            "to_node": "greenhouse", "direct": True}))
-            direct = await receive(greenhouse, lambda m: m.get("body") == "pair only")
+            private_body = chr(0x1F63A) * 8192
+            await operator.send(json.dumps({"target": "hermes-greenhouse", "body": private_body,
+                                            "to_node": "greenhouse", "direct": True}, ensure_ascii=False))
+            direct = await receive(greenhouse, lambda m: m.get("body") == private_body)
             self.assertTrue(direct["direct"])
             self.assertEqual("home", direct["from_node"])
-            await receive(operator, lambda m: m.get("body") == "pair only")
+            await receive(operator, lambda m: m.get("body") == private_body)
             with self.assertRaises(TimeoutError):
-                await asyncio.wait_for(receive(fourth, lambda m: m.get("body") == "pair only"), 0.3)
+                await asyncio.wait_for(receive(fourth, lambda m: m.get("body") == private_body), 0.3)
             for room in rooms.values():
-                self.assertNotIn("pair only", {m["body"] for m in room.journal.snapshot()})
+                self.assertNotIn(private_body, {m["body"] for m in room.journal.snapshot()})
             for index in range(210):
                 rooms["home"].journal.add({
                     "id": f"backlog-{index}", "type": "chat", "sender": "operator",
