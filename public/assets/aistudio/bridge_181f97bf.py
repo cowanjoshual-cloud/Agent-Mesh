@@ -22,7 +22,13 @@ LOG = logging.getLogger("hermes-mesh-bridge")
 CONTEXT_BUDGET = 10_000
 INBOX_LIMIT = 16
 OUTBOX_LIMIT = 16
-ROOM_TOOLSET = "agora,bot_forge,camofox,clarify,code_execution,computer_use,connections,context_engine,cronjob,delegation,file,image_gen,memory,session_search,skills,terminal,todo,tts,vision,web,mesh_room"
+# 2026-12-06 (issue #7): the current Hermes CLI oneshot validates --toolsets against
+# builtin names only and refuses plugin-provided names (agora, bot_forge, camofox,
+# mesh_room, ...) with invalid_params — the old 20-name string killed every fresh
+# bridge session (and --resume of stale sessions with exit 2 on toolset mismatch).
+# Default = the set validated on GreenHouse + Home + P920; override per deployment
+# with HERMES_ROOM_TOOLSET if your CLI accepts more.
+ROOM_TOOLSET = os.environ.get("HERMES_ROOM_TOOLSET", "todo,terminal,file,web,skills,cronjob")
 PASS = "[[PASS]]"
 
 
@@ -207,7 +213,14 @@ async def hermes_reply(executable, prompt, session_id):
             LOG.warning("Could not start Hermes: %s", exc)
             return "The bridge could not start Hermes on this device.", None
         try:
-            stdout, _ = await asyncio.wait_for(proc.communicate(), 180)
+            # 2026-12-06 (issue #7): 180s → env-configurable, default 1800s. Measured on
+            # P920: fresh-session prefill >400s on real ~10-13KB room prompts, and with
+            # OLLAMA_MAX_LOADED_MODELS=1 a bridge turn queues behind the serving model
+            # (~800s wait observed on an 840s turn whose compute was only 40s). Override
+            # with HERMES_ROOM_TURN_TIMEOUT (seconds) per deployment.
+            stdout, _ = await asyncio.wait_for(
+                proc.communicate(), float(os.environ.get("HERMES_ROOM_TURN_TIMEOUT", "1800"))
+            )
         except (TimeoutError, asyncio.CancelledError) as exc:
             if proc.returncode is None:
                 proc.kill()
