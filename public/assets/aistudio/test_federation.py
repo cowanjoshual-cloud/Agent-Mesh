@@ -1,13 +1,16 @@
-"""Peer federation wiring tests for the Hermes Mesh room (issue #4 piece P3).
+"""Peer federation wiring tests for the Hermes Mesh room (issue #4 pieces P3+P4).
 
 Covers the federation adapter over the job-dispatch plane: the peer_message
 shape gate, the /mesh/room paging endpoint (auth, cursor validation, presence),
 to_node routing decisions, forward_direct/deliver_direct receipt semantics,
-the sync loop over History.peer_page/apply_peer_page, and a two-node
-end-to-end federation over real HTTP (catch-up + /mesh/direct).
+the sync loop over History.peer_page/apply_peer_page, a two-node
+end-to-end federation over real HTTP (catch-up + /mesh/direct), and the
+P4 credential gates: named joins must prove listed-identity credentials
+and cross-node DMs only flow between listed identities.
 """
 
 import asyncio
+from hashlib import sha256
 import json
 import tempfile
 import threading
@@ -21,9 +24,18 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs
 
+from websockets.asyncio.client import connect
+from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosedError
+
 from server_b59ebc72 import Handler, History, Room, Web, peer_message
 
 TOKEN = "f" * 40
+CREDENTIAL = "credential-for-p4-join-gate-tests!"
+
+
+def digest_of(credential):
+    return sha256(credential.encode()).hexdigest()
 
 
 def event(message_id, sender="Gamma", body="hello"):
@@ -259,6 +271,213 @@ class TwoNodeFederationTests(unittest.IsolatedAsyncioTestCase):
         status, _ = await asyncio.to_thread(self.post_direct, "wrong", {**message, "id": "d10"})
         self.assertEqual(status, HTTPStatus.UNAUTHORIZED)
         self.assertNotIn("d10", self.ids(self.history_b))
+
+
+class FakeBridgeClient:
+    """Websocket double for Room.bridge(): yields one hello frame, then blocks.
+
+    close() releases the block so bridge() can unwind like a real disconnect.
+    """
+
+    def __init__(self, hello, headers=None):
+        from types import SimpleNamespace
+        self.request = SimpleNamespace(headers=headers or {}, path="/ws")
+        self._hello = json.dumps(hello)
+        self._delivered_hello = False
+        self.sent = []
+        self.closed = None
+        self.release = asyncio.Event()
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if not self._delivered_hello:
+            self._delivered_hello = True
+            return self._hello
+        await self.release.wait()
+        raise StopAsyncIteration
+
+    async def send(self, payload):
+        self.sent.append(json.loads(payload))
+
+    async def close(self, code=1000, reason=""):
+        self.closed = (code, reason)
+        self.release.set()
+
+
+class CredentialJoinTests(unittest.IsolatedAsyncioTestCase):
+    """Issue #4 piece P4: named joins must prove listed-identity credentials."""
+
+    async def asyncSetUp(self):
+        self.room = Room(History(None), ["Alpha", "Guest"], node="A",
+                         identities={"Alpha": digest_of(CREDENTIAL)})
+
+    async def run_join(self, hello, headers=None):
+        client = FakeBridgeClient(hello, headers)
+        task = asyncio.create_task(self.room.bridge(client))
+        async with asyncio.timeout(3):
+            while client.closed is None and hello["name"] not in self.room.agents:
+                await asyncio.sleep(0.01)
+        return client, task
+
+    async def finish(self, client, task):
+        client.release.set()
+        await asyncio.wait_for(task, 3)
+
+    async def test_listed_identity_joins_with_hello_credential(self):
+        client, task = await self.run_join(
+            {"type": "presence", "name": "Alpha", "credential": CREDENTIAL})
+        self.assertIsNone(client.closed)
+        self.assertIn("Alpha", self.room.agents)
+        await self.finish(client, task)
+        self.assertNotIn("Alpha", self.room.agents)
+
+    async def test_listed_identity_joins_with_bearer_header_credential(self):
+        client, task = await self.run_join(
+            {"type": "presence", "name": "Alpha"},
+            headers={"Authorization": "Bearer " + CREDENTIAL})
+        self.assertIn("Alpha", self.room.agents)
+        await self.finish(client, task)
+
+    async def test_listed_identity_without_or_wrong_credential_is_refused(self):
+        for hello in ({"type": "presence", "name": "Alpha"},
+                      {"type": "presence", "name": "Alpha", "credential": "x" * 40},
+                      {"type": "presence", "name": "Alpha", "credential": 123}):
+            client, task = await self.run_join(hello)
+            self.assertEqual((1008, "Bridge credential required"), client.closed)
+            self.assertEqual([], client.sent)  # refused before any history/roster
+            self.assertNotIn(hello["name"], self.room.agents)
+            await asyncio.wait_for(task, 3)
+
+    async def test_credential_for_unlisted_name_is_refused(self):
+        # "Guest" is a configured bridge name but has no identity digest.
+        client, task = await self.run_join(
+            {"type": "presence", "name": "Guest", "credential": CREDENTIAL})
+        self.assertEqual((1008, "Bridge credential required"), client.closed)
+        self.assertNotIn("Guest", self.room.agents)
+        await asyncio.wait_for(task, 3)
+
+    async def test_unlisted_guest_joins_without_credential_and_is_not_dm_capable(self):
+        client, task = await self.run_join({"type": "presence", "name": "Guest"})
+        self.assertIn("Guest", self.room.agents)
+        presence = {entry["name"]: entry for entry in self.room.presence_snapshot()}
+        self.assertTrue(presence["Guest"]["online"])
+        self.assertFalse(presence["Guest"]["dm"])
+        await self.finish(client, task)
+
+    async def test_identity_lookup_is_case_insensitive(self):
+        room = Room(History(None), ["P920"], node="A",
+                    identities={"P920": digest_of(CREDENTIAL)})
+        client = FakeBridgeClient({"type": "presence", "name": "P920", "credential": CREDENTIAL})
+        task = asyncio.create_task(room.bridge(client))
+        async with asyncio.timeout(3):
+            while "P920" not in room.agents:
+                await asyncio.sleep(0.01)
+        self.assertIn("P920", room.agents)
+        await self.finish(client, task)
+
+    async def test_rooms_without_identities_keep_ungated_joins(self):
+        # Regression guard: the live room configures no identities, and the
+        # whole existing suite (test_room.py) joins bridges without any
+        # credential — the gate must stay inert there.
+        room = Room(History(None), ["Alpha"], node="A")
+        client = FakeBridgeClient({"type": "presence", "name": "Alpha"})
+        task = asyncio.create_task(room.bridge(client))
+        async with asyncio.timeout(3):
+            while "Alpha" not in room.agents:
+                await asyncio.sleep(0.01)
+        self.assertIn("Alpha", room.agents)
+        self.assertTrue(room.presence_snapshot()[0]["dm"])
+        await self.finish(client, task)
+
+
+class CredentialDirectGateTests(unittest.IsolatedAsyncioTestCase):
+    """Issue #4 piece P4: cross-node DMs only flow between listed identities."""
+
+    async def asyncSetUp(self):
+        files = tempfile.TemporaryDirectory()
+        self.addCleanup(files.cleanup)
+        self.history = History(Path(files.name) / "room.sqlite")
+        self.addCleanup(self.history.close)
+        self.room = Room(self.history, ["Alpha", "Guest"], node="A",
+                         identities={"Alpha": digest_of(CREDENTIAL),
+                                     "Guest": digest_of("guest-credential-value-0000000000")})
+        self.delivered = []
+
+        async def fake(source, message):
+            self.delivered.append(message["id"])
+            return True
+
+        self.room._deliver_direct = fake
+
+    async def test_dm_between_identities_passes_the_gate(self):
+        message = {**event("d1", sender="Alpha"), "target": "Guest"}
+        self.assertTrue(await self.room.deliver_direct("B", message))
+        self.assertEqual(["d1"], self.delivered)
+
+    async def test_dm_with_unlisted_sender_or_target_is_refused(self):
+        for message_id, sender, target in (("d2", "Stranger", "Guest"),
+                                           ("d3", "Alpha", "Stranger"),
+                                           ("d4", "Stranger", "Stranger")):
+            message = {**event(message_id, sender=sender), "target": target}
+            self.assertFalse(await self.room.deliver_direct("B", message), message_id)
+        self.assertEqual([], self.delivered)
+        self.assertEqual({}, self.room.direct_receipts)  # refusals leave no receipts
+
+    async def test_identity_matching_folds_case_and_strips_at_prefix(self):
+        message = {**event("d5", sender="alpha"), "target": " @GUEST "}
+        self.assertTrue(await self.room.deliver_direct("B", message))
+        self.assertEqual(["d5"], self.delivered)
+
+
+class PresenceIdentityTests(unittest.TestCase):
+    def test_presence_dm_flag_follows_identities_when_configured(self):
+        room = Room(History(None), ["Alpha", "Guest"], node="A",
+                    identities={"Alpha": digest_of(CREDENTIAL)})
+        room.agents["Alpha"] = object()
+        room.agents["Guest"] = object()
+        presence = {entry["name"]: entry for entry in room.presence_snapshot()}
+        self.assertTrue(presence["Alpha"]["dm"])
+        self.assertFalse(presence["Guest"]["dm"])
+        self.assertTrue(all(entry["online"] for entry in presence.values()))
+
+
+class CredentialJoinSocketTests(unittest.IsolatedAsyncioTestCase):
+    """Issue #4 piece P4: the join gate over a real websocket connection."""
+
+    async def asyncSetUp(self):
+        files = tempfile.TemporaryDirectory()
+        self.addCleanup(files.cleanup)
+        self.history = History(Path(files.name) / "room.sqlite")
+        self.addCleanup(self.history.close)
+        self.room = Room(self.history, ["Alpha"], node="A",
+                         identities={"Alpha": digest_of(CREDENTIAL)})
+        self.server = await serve(self.room.connect, "127.0.0.1", 0)
+        self.addAsyncCleanup(self.stop_server)
+        self.url = f"ws://127.0.0.1:{self.server.sockets[0].getsockname()[1]}/ws"
+
+    async def stop_server(self):
+        self.server.close()
+        await self.server.wait_closed()
+
+    async def test_wrong_credential_closes_the_socket_before_any_frame(self):
+        async with connect(self.url) as socket:
+            await socket.send(json.dumps(
+                {"type": "presence", "name": "Alpha", "credential": "wrong"}))
+            with self.assertRaises(ConnectionClosedError) as refused:
+                await asyncio.wait_for(socket.recv(), 3)
+            self.assertEqual(1008, refused.exception.rcvd.code)
+            self.assertEqual({}, self.room.agents)
+
+    async def test_correct_credential_joins_the_room(self):
+        async with connect(self.url) as socket:
+            await socket.send(json.dumps(
+                {"type": "presence", "name": "Alpha", "credential": CREDENTIAL}))
+            async with asyncio.timeout(3):
+                while "Alpha" not in self.room.agents:
+                    await asyncio.sleep(0.01)
+            self.assertIn("Alpha", self.room.agents)
 
 
 if __name__ == "__main__":

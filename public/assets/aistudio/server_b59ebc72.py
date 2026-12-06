@@ -24,7 +24,7 @@ from uuid import uuid4
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
-from mesh_peer import authorized_peer, mesh_config, request_peer
+from mesh_peer import authorized_peer, matches_identity, mesh_config, request_peer
 
 LOG = logging.getLogger("hermes-mesh")
 ASSETS = Path(__file__).resolve().parent
@@ -259,7 +259,12 @@ class Room:
         self.agent_hashes = agent_hashes or {}
         self.node = node
         self.peers = peers or {}
-        self.identities = identities or {}
+        # Issue #4 piece P4: participant digests are looked up case-insensitively
+        # (mesh-config already stores them casefolded; direct construction may not).
+        self.identities = {
+            key.casefold(): value for key, value in (identities or {}).items()
+            if isinstance(key, str) and isinstance(value, str)
+        }
         self.remote_presence = {}
         self.direct_receipts = {}
         self.browsers = set()
@@ -276,10 +281,16 @@ class Room:
         ]
 
     def presence_snapshot(self):
-        """Agent presence advertised to peers over /mesh/room (issue #4 P3)."""
+        """Agent presence advertised to peers over /mesh/room (issue #4 P3/P4).
+
+        With configured identities, DM capability follows the participant
+        list (guests join but are not DM targets); without them, every online
+        agent is DM-capable as before.
+        """
         return [
             {"name": name, "host": self.node, "node": self.node,
-             "online": name in self.agents, "dm": name in self.agents}
+             "online": name in self.agents,
+             "dm": (name.casefold() in self.identities) if self.identities else name in self.agents}
             for name in dict.fromkeys([*self.names, *self.agents])
         ]
 
@@ -308,13 +319,23 @@ class Room:
     async def deliver_direct(self, source, message):
         """Accept a peer-forwarded direct message for a local agent (issue #4 P3).
 
-        Credential/identity gating of participants is piece P4; P3 relies on
-        the per-peer bearer token that authorized the /mesh/direct call.
+        Issue #4 piece P4: when the room configures participant identities,
+        both sender and target must be listed identities — DMs cross node
+        boundaries only between credentialed participants, mirroring the
+        join gate in bridge(). Without identities, the per-peer bearer token
+        that authorized the /mesh/direct call remains the only gate.
         Redeliveries of the same (sender, id) within 600s resolve to the
         first outcome instead of re-dispatching the job.
         """
         if not peer_message(message):
             return False
+        if self.identities:
+            target = message.get("target")
+            target = target.strip().lstrip("@") if isinstance(target, str) else ""
+            if (message["sender"].casefold() not in self.identities
+                    or target.casefold() not in self.identities):
+                LOG.info("Direct message refused: sender or target is not a room identity")
+                return False
         receipt = (message["sender"].casefold(), message["id"])
         now = time.monotonic()
         self.direct_receipts = {key: record for key, record in self.direct_receipts.items()
@@ -741,6 +762,23 @@ class Room:
             ):
                 await client.close(1008, "Bridge name unavailable")
                 return
+            # Issue #4 piece P4: credential-gated join. When the room
+            # configures participant identities, a name with a digest must
+            # prove its credential (hello frame or Bearer header) and a
+            # credential for an unlisted name is refused — the gate runs
+            # before sync_bridge so a rejected joiner never sees history.
+            if self.identities:
+                digest = self.identities.get(requested.strip().casefold())
+                credential = hello.get("credential")
+                if not isinstance(credential, str) or not credential:
+                    authorization = client.request.headers.get("Authorization", "")
+                    credential = authorization[7:] if authorization.startswith("Bearer ") else ""
+                if (digest is not None and not matches_identity(digest, credential)) or (
+                    digest is None and credential
+                ):
+                    LOG.warning("Bridge %s refused: invalid or missing room credential", requested)
+                    await client.close(1008, "Bridge credential required")
+                    return
             room_protocol = hello.get("room_protocol")
             shared_session = room_protocol in (2, 3)
             if shared_session and not await self.sync_bridge(client, hello):
