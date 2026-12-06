@@ -1,10 +1,20 @@
 """Tests for the bridge's shared transcript and native-session bookkeeping."""
 
+import asyncio
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
-from bridge_181f97bf import RoomState, make_prompt, room_answer
+from bridge_181f97bf import (
+    INBOX_LIMIT,
+    OUTBOX_LIMIT,
+    ReplyOutbox,
+    RoomState,
+    make_prompt,
+    receive,
+    room_answer,
+)
 
 
 class RoomStateTest(unittest.TestCase):
@@ -57,3 +67,113 @@ class RoomStateTest(unittest.TestCase):
             result = room_answer(turn, text, "session", 4, ["Beta"])
             self.assertEqual(result["nominee"], "Beta")
             self.assertEqual(result["body"], "My note.")
+
+    def test_room_answers_carry_unique_frame_ids(self):
+        turn = {"id": "question", "mode": "direct"}
+        first = room_answer(turn, "hello", "session", 4, [])
+        second = room_answer(turn, "hello", "session", 4, [])
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertEqual(first["reply_to"], "question")
+        passed = room_answer({"id": "q2", "mode": "consult"}, "[[PASS]]", "session", 4, ["Beta"])
+        self.assertEqual(passed["type"], "pass")
+        self.assertTrue(passed["id"])
+
+
+class FakeSocket:
+    """Minimal websocket double: iterates canned frames and records sends."""
+
+    def __init__(self, frames=(), fail_sends=0):
+        self.frames = list(frames)
+        self.fail_sends = fail_sends
+        self.sent = []
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if not self.frames:
+            raise StopAsyncIteration
+        return self.frames.pop(0)
+
+    async def send(self, payload):
+        if self.fail_sends:
+            self.fail_sends -= 1
+            raise ConnectionResetError("simulated send failure")
+        self.sent.append(json.loads(payload))
+
+
+def identity_frame(room_id="test-room"):
+    return json.dumps({"type": "room_identity", "room_id": room_id})
+
+
+def request_frame(number):
+    return json.dumps({
+        "type": "request", "id": f"request-{number}", "target": "Alpha",
+        "sender": "Operator", "body": f"Question {number}",
+    })
+
+
+class ReplyOutboxTest(unittest.TestCase):
+    def test_failed_send_keeps_reply_pending_and_reconnect_retries_identical_frame(self):
+        outbox = ReplyOutbox()
+        outbox.offer({"type": "reply", "id": "reply-1", "reply_to": "request-1", "body": "answer"})
+
+        async def scenario():
+            await outbox.drain(FakeSocket(fail_sends=1))
+            self.assertIsNotNone(outbox.pending)
+            self.assertEqual(outbox.pending["id"], "reply-1")
+            healed = FakeSocket()
+            sender = asyncio.create_task(outbox.drain(healed))
+            await asyncio.sleep(0.01)
+            sender.cancel()
+            await asyncio.gather(sender, return_exceptions=True)
+            return healed.sent
+
+        sent = asyncio.run(scenario())
+        self.assertEqual([frame["id"] for frame in sent], ["reply-1"])
+
+    def test_saturated_outbox_rejects_without_blocking(self):
+        outbox = ReplyOutbox()
+        for index in range(OUTBOX_LIMIT):
+            self.assertTrue(outbox.offer({"id": index}))
+        self.assertFalse(outbox.offer({"id": "overflow"}))
+
+
+class ReceiveTest(unittest.TestCase):
+    def run_receive(self, frames, name="Alpha"):
+        with tempfile.TemporaryDirectory() as directory:
+            state = RoomState(Path(directory) / "room.sqlite", name, "ws://room.example/ws")
+            try:
+                inbox = asyncio.Queue(maxsize=INBOX_LIMIT)
+                outbox = ReplyOutbox()
+                socket = FakeSocket(frames)
+                asyncio.run(receive(socket, inbox, outbox, state, []))
+                queued = [inbox.get_nowait() for _ in range(inbox.qsize())]
+                failed = [outbox.queue.get_nowait() for _ in range(outbox.queue.qsize())]
+                return queued, failed, socket.sent
+            finally:
+                state.db.close()
+
+    def test_requests_queue_up_to_the_limit_then_fail_fast_with_logging(self):
+        frames = [identity_frame()] + [request_frame(n) for n in range(INBOX_LIMIT + 3)]
+        with self.assertLogs("hermes-mesh-bridge", level="WARNING") as logs:
+            queued, failed, sent = self.run_receive(frames)
+        self.assertEqual(len(queued), INBOX_LIMIT)
+        self.assertEqual([frame["reply_to"] for frame in failed],
+                         [f"request-{n}" for n in range(INBOX_LIMIT, INBOX_LIMIT + 3)])
+        self.assertTrue(all(frame["failed"] for frame in failed))
+        self.assertEqual(sent, [])  # the socket is no longer written to directly
+        self.assertTrue(any("saturated" in line.lower() for line in logs.output))
+
+    def test_room_error_frames_are_logged(self):
+        frames = [identity_frame(), json.dumps({"type": "room_error", "body": "This message is too long."})]
+        with self.assertLogs("hermes-mesh-bridge", level="WARNING") as logs:
+            self.run_receive(frames)
+        self.assertTrue(any("too long" in line for line in logs.output))
+
+    def test_unidentified_bridge_fails_fast_through_the_outbox(self):
+        queued, failed, sent = self.run_receive([request_frame(0)])
+        self.assertEqual(queued, [])
+        self.assertEqual(len(failed), 1)
+        self.assertTrue(failed[0]["failed"])
+        self.assertEqual(sent, [])
