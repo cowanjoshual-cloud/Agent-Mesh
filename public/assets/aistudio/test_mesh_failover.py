@@ -1,25 +1,35 @@
+"""Failover and federation acceptance tests for the Hermes Mesh room.
+
+JournalTests pins the mesh_peer.Journal contract; HistoryPeerTests (issue #4
+piece P2) re-points those scenarios at History; MeshIntegrationTests (issue #4
+piece P5) re-points the old main-branch failover acceptance test at the wired
+federation runtime (disposition map: issue #3 comment 7439148529; port map:
+issue #4 comment 7442161678). Four rooms federated over real HTTP/WebSocket
+prove catch-up replication of a public transcript, bridge failover between
+hosts with history continuity, credential-gated rejoins, guest-DM refusal at
+the receiving node's identity gate, cross-node private-DM dispatch with reply
+replication through the shared transcript, presence-driven offline routing,
+multi-page backlog catch-up, and peer-token rejection. The old test's bridge
+send-ack scenario belongs to the bridge plane and is covered by P1's
+ReplyOutbox unit tests (test_bridge).
+"""
+
 import asyncio
 from hashlib import sha256
-import importlib.util
 import json
 from pathlib import Path
 import tempfile
 import threading
-import time
 import unittest
 from http.server import ThreadingHTTPServer
 from urllib.error import HTTPError
 
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosedError
 
 from mesh_peer import Journal, request_peer
-
-spec = importlib.util.spec_from_file_location(
-    "hermes_mesh_server", Path(__file__).with_name("server_b59ebc72.py")
-)
-server = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(server)
+from server_b59ebc72 import Handler, History, Room, Web
 
 
 async def receive(ws, predicate):
@@ -30,127 +40,220 @@ async def receive(ws, predicate):
                 return message
 
 
-async def join(uri, name, credential=""):
-    ws = await connect(uri)
-    await ws.send(json.dumps({"type": "presence", "name": name, "credential": credential}))
-    await receive(ws, lambda m: m.get("type") == "presence" and m.get("name") == name)
-    return ws
-
-
 class MeshIntegrationTests(unittest.IsolatedAsyncioTestCase):
-    @unittest.skip(
-        "Decision surface (issue #3): the merged runtime (feature side) has no "
-        "mesh_peer wiring — no Room.peers/sync_peer/handler_for or token-authed "
-        "/mesh/* HTTP — so this acceptance test cannot run until option (a) "
-        "composes peer sync into the merged Room. The Journal unit tests below "
-        "remain green on the merged tree. Disposition map: issue #3 comment "
-        "7439148529."
-    )
+    """Issue #4 piece P5: four hosts, one shared transcript, real federation."""
+
+    async def asyncSetUp(self):
+        files = tempfile.TemporaryDirectory()
+        self.addCleanup(files.cleanup)
+        directory = Path(files.name)
+        loop = asyncio.get_running_loop()
+        names = ("p920", "home", "greenhouse", "fourth")
+        self.operator_token = "o" * 48
+        self.agent_token = "g" * 48
+        identities = {"operator": sha256(self.operator_token.encode()).hexdigest(),
+                      "hermes-greenhouse": sha256(self.agent_token.encode()).hexdigest()}
+        self.rooms, self.histories, self.sockets, self.http = {}, {}, {}, {}
+        for name in names:
+            history = History(directory / f"{name}.sqlite")
+            self.addCleanup(history.close)
+            room = Room(history, [], node=name, identities=identities)
+            ws_server = await serve(room.connect, "127.0.0.1", 0)
+            web_server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            web_server.web = Web(history, b"", None, room=room)
+            web_server.room = room
+            web_server.mesh_loop = loop
+            worker = threading.Thread(target=web_server.serve_forever, daemon=True)
+            worker.start()
+            self.rooms[name] = room
+            self.histories[name] = history
+            self.sockets[name] = ws_server
+            self.http[name] = web_server
+            self.addAsyncCleanup(ws_server.wait_closed)
+            self.addCleanup(ws_server.close)
+            self.addCleanup(lambda server=web_server, worker=worker: (server.shutdown(), worker.join()))
+        for name in names:
+            for peer in set(names) - {name}:
+                self.rooms[name].peers[peer] = {
+                    "token": "-".join(sorted((name, peer))).ljust(40, "x"),
+                    "http": f"http://127.0.0.1:{self.http[peer].server_port}",
+                    "ws": self.uri(peer),
+                }
+
+    def uri(self, name):
+        return f"ws://127.0.0.1:{self.sockets[name].sockets[0].getsockname()[1]}/ws"
+
+    def stored_count(self, node, message_id):
+        row = self.histories[node].db.execute(
+            "SELECT COUNT(*) FROM messages WHERE id = ?", (message_id,)).fetchone()
+        return row[0]
+
+    def total_count(self, node):
+        return self.histories[node].db.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+
+    def find_event(self, node, message_id):
+        row = self.histories[node].db.execute(
+            "SELECT payload FROM messages WHERE id = ?", (message_id,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def bodies(self, node):
+        rows = self.histories[node].db.execute("SELECT payload FROM messages").fetchall()
+        return {json.loads(row[0])["body"] for row in rows}
+
+    async def wait_until(self, predicate):
+        async with asyncio.timeout(5):
+            while not predicate():
+                await asyncio.sleep(0.01)
+
+    async def join_bridge(self, node, name, credential="", protocol=None):
+        room = self.rooms[node]
+        socket = await connect(self.uri(node))
+        self.addAsyncCleanup(socket.close)
+        hello = {"type": "presence", "name": name, "credential": credential}
+        if protocol is not None:
+            hello["room_protocol"] = protocol
+        await socket.send(json.dumps(hello))
+        await self.wait_until(lambda: name in room.agents)
+        return socket
+
+    async def drain_join(self, socket):
+        """Collect the frames a room_protocol-2 bridge receives on joining."""
+        synced = []
+        async with asyncio.timeout(5):
+            while True:
+                message = await receive(socket, lambda m: m.get("type") in {"room_sync", "room_roster"})
+                if message["type"] == "room_roster":
+                    return synced
+                synced.extend(message.get("messages", []))
+
+    async def open_browser(self, node):
+        socket = await connect(self.uri(node), origin="http://mesh.test")
+        self.addAsyncCleanup(socket.close)
+        await receive(socket, lambda m: m.get("type") == "room_snapshot")
+        return socket
+
     async def test_four_hosts_failover_catchup_and_direct_isolation(self):
-        with tempfile.TemporaryDirectory() as directory:
-            names = ("p920", "home", "greenhouse", "fourth")
-            operator_token = "o" * 48
-            agent_token = "g" * 48
-            identities = {"operator": sha256(operator_token.encode()).hexdigest(),
-                          "hermes-greenhouse": sha256(agent_token.encode()).hexdigest()}
-            rooms = {name: server.Room(name, {}, Journal(Path(directory) / f"{name}.db"), identities)
-                     for name in names}
-            sockets = {}
-            http = {}
-            for name, room in rooms.items():
-                ws_server = await serve(room.handle, "127.0.0.1", 0)
-                sockets[name] = ws_server
-                self.addAsyncCleanup(ws_server.wait_closed)
-                self.addCleanup(ws_server.close)
-                web = ThreadingHTTPServer(("127.0.0.1", 0),
-                    server.handler_for(room, asyncio.get_running_loop(), ws_server.sockets[0].getsockname()[1]))
-                thread = threading.Thread(target=web.serve_forever, daemon=True)
-                thread.start()
-                http[name] = web
-                self.addCleanup(web.server_close)
-                self.addCleanup(web.shutdown)
+        operator = await self.join_bridge("p920", "operator", self.operator_token)
+        greenhouse = await self.join_bridge("greenhouse", "hermes-greenhouse", self.agent_token)
+        fourth = await self.join_bridge("fourth", "observer")
+        p920_browser = await self.open_browser("p920")
+        await p920_browser.send(json.dumps({"sender": "operator", "target": "@all", "body": "before outage"}))
+        public = await receive(p920_browser, lambda m: m.get("body") == "before outage")
 
-            def uri(name):
-                return f"ws://127.0.0.1:{sockets[name].sockets[0].getsockname()[1]}/ws"
+        # Catch-up: every peer replicates the public transcript off p920, and
+        # a second sync round is a no-op (idempotent by message id, cursor stable).
+        for node in ("home", "greenhouse", "fourth"):
+            room = self.rooms[node]
+            await room.sync_peer("p920", room.peers["p920"])
+            cursor = room.history.get_peer_cursor("p920")
+            await room.sync_peer("p920", room.peers["p920"])
+            self.assertEqual(1, self.stored_count(node, public["id"]))
+            self.assertEqual(cursor, room.history.get_peer_cursor("p920"))
+            self.assertIn("before outage", self.bodies(node))
 
-            for name, room in rooms.items():
-                for peer in rooms.keys() - {name}:
-                    room.peers[peer] = {"token": "-".join(sorted((name, peer))).ljust(40, "x"),
-                                        "http": f"http://127.0.0.1:{http[peer].server_port}", "ws": uri(peer)}
+        # Failover: p920's WebSocket host goes down; the credentialed operator
+        # bridge reconnects to home and resumes from the shared history.
+        self.sockets["p920"].close()
+        await self.sockets["p920"].wait_closed()
+        await self.wait_until(lambda: not self.rooms["p920"].agents)
+        operator = await self.join_bridge("home", "operator", self.operator_token, protocol=2)
+        synced = await self.drain_join(operator)
+        self.assertIn("before outage", {message["body"] for message in synced})
+        # Peers refresh presence: p920's host is gone, so its stale online
+        # entry clears on the next sync round (as the background loop would).
+        for node in ("home", "greenhouse", "fourth"):
+            await self.rooms[node].sync_peer("p920", self.rooms[node].peers["p920"])
 
-            operator = await join(uri("p920"), "operator", operator_token)
-            greenhouse = await join(uri("greenhouse"), "hermes-greenhouse", agent_token)
-            fourth = await join(uri("fourth"), "observer")
-            for ws in (operator, greenhouse, fourth):
-                self.addAsyncCleanup(ws.close)
+        home_browser = await self.open_browser("home")
+        await home_browser.send(json.dumps({"sender": "operator", "target": "@all", "body": "after outage"}))
+        after = await receive(home_browser, lambda m: m.get("body") == "after outage")
+        for node in ("greenhouse", "fourth"):
+            room = self.rooms[node]
+            await room.sync_peer("home", room.peers["home"])
+            self.assertEqual({"before outage", "after outage"}, self.bodies(node))
+            self.assertEqual(1, self.stored_count(node, public["id"]))
 
-            await operator.send(json.dumps({"target": "@all", "body": "before outage"}))
-            public = await receive(operator, lambda m: m.get("body") == "before outage")
-            for name in rooms.keys() - {"p920"}:
-                room = rooms[name]
-                await room.sync_peer("p920", room.peers["p920"])
-                await room.sync_peer("p920", room.peers["p920"])
-                self.assertEqual([public], room.journal.snapshot())
+        # Credential gate: an uncredentialed rejoin under a listed name is
+        # refused before any frame, and the refusal stores nothing anywhere.
+        totals = {node: self.total_count(node) for node in self.rooms}
+        async with connect(self.uri("home")) as impostor:
+            await impostor.send(json.dumps({"type": "presence", "name": "operator"}))
+            with self.assertRaises(ConnectionClosedError) as refused:
+                await asyncio.wait_for(impostor.recv(), 3)
+            self.assertEqual(1008, refused.exception.rcvd.code)
+        self.assertIn("operator", self.rooms["home"].agents)
+        self.assertEqual(totals, {node: self.total_count(node) for node in self.rooms})
 
-            home_uri = uri("home")
-            sockets["p920"].close()
-            await sockets["p920"].wait_closed()
-            await operator.wait_closed()
-            operator = await connect(home_uri)
-            self.addAsyncCleanup(operator.close)
-            history = await receive(operator, lambda m: m.get("type") == "history")
-            self.assertEqual(history["messages"], [public])
-            await operator.send(json.dumps({"type": "presence", "name": "operator", "credential": operator_token}))
-            await receive(operator, lambda m: m.get("name") == "operator")
-            await operator.send(json.dumps({"target": "@all", "body": "after outage"}))
-            await receive(operator, lambda m: m.get("body") == "after outage")
-            for name in ("greenhouse", "fourth"):
-                await rooms[name].sync_peer("home", rooms[name].peers["home"])
-                self.assertEqual({"before outage", "after outage"},
-                                 {m["body"] for m in rooms[name].journal.snapshot()})
-
-            async with connect(home_uri) as unauthenticated:
-                await unauthenticated.send(json.dumps({"type": "presence", "name": "operator"}))
-                await receive(unauthenticated, lambda m: m.get("type") == "delivery_error")
-                self.assertNotIn("credential", str(rooms["home"].snapshot()))
-            await fourth.send(json.dumps({"target": "operator", "body": "guest attempt", "direct": True}))
-            await receive(fourth, lambda m: m.get("type") == "delivery_error")
-
-            await rooms["home"].sync_peer("greenhouse", rooms["home"].peers["greenhouse"])
-            private_body = chr(0x1F63A) * 8192
-            await operator.send(json.dumps({"target": "hermes-greenhouse", "body": private_body,
-                                            "to_node": "greenhouse", "direct": True}, ensure_ascii=False))
-            direct = await receive(greenhouse, lambda m: m.get("body") == private_body)
-            self.assertTrue(direct["direct"])
-            self.assertEqual("home", direct["from_node"])
-            await receive(operator, lambda m: m.get("body") == private_body)
+        # Direct isolation (guest): fourth's guest observer DMs the operator
+        # hosted on home; home's identity gate refuses the unlisted sender,
+        # so the attempt is stored undelivered and dispatched to no agent.
+        fourth_browser = await self.open_browser("fourth")
+        await fourth_browser.send(json.dumps({"sender": "observer", "target": "operator", "body": "guest attempt"}))
+        guest = await receive(fourth_browser, lambda m: m.get("body") == "guest attempt")
+        self.assertEqual({"operator": "offline"}, guest["delivery"])
+        self.assertEqual("home", guest["forwarded_to"])
+        for socket in (operator, greenhouse):
             with self.assertRaises(TimeoutError):
-                await asyncio.wait_for(receive(fourth, lambda m: m.get("body") == private_body), 0.3)
-            for room in rooms.values():
-                self.assertNotIn(private_body, {m["body"] for m in room.journal.snapshot()})
-            for index in range(210):
-                rooms["home"].journal.add({
-                    "id": f"backlog-{index}", "type": "chat", "sender": "operator",
-                    "target": "@all", "ts": public["ts"] - 120, "body": f"backlog {index}",
-                })
-            await rooms["fourth"].sync_peer("home", rooms["fourth"].peers["home"])
-            self.assertEqual(212, len(rooms["fourth"].journal.snapshot(1000)))
-            await operator.send(json.dumps({"id": "send-ack", "target": "@all", "body": "accepted"}))
-            acknowledged = await receive(operator, lambda m: m.get("type") == "accepted")
-            self.assertEqual("send-ack", acknowledged["client_id"])
+                await asyncio.wait_for(receive(socket, lambda m: m.get("body") == "guest attempt"), 0.3)
 
-            await greenhouse.close()
-            await operator.send(json.dumps({"target": "hermes-greenhouse", "body": "still private",
-                                            "to_node": "greenhouse", "direct": True}))
-            await receive(operator, lambda m: m.get("type") == "delivery_error")
-            with self.assertRaises(HTTPError) as denied:
-                await asyncio.to_thread(request_peer,
-                    {**rooms["fourth"].peers["greenhouse"], "token": "invalid"}, "/mesh/room")
-            self.assertEqual(401, denied.exception.code)
+        # Direct isolation (identity DM): a private DM between listed
+        # identities crosses nodes — home routes it to greenhouse via to_node,
+        # greenhouse dispatches it to the agent, and its reply replicates back
+        # to home through the shared transcript.
+        await self.rooms["home"].sync_peer("greenhouse", self.rooms["home"].peers["greenhouse"])
+        # The browser plane caps bodies at MESSAGE_LIMIT (8000); the old test's
+        # 8192-character body now draws a room_error instead of a DM.
+        private_body = chr(0x1F63A) * 7999
+        await home_browser.send(json.dumps({"sender": "operator", "target": "hermes-greenhouse",
+                                            "body": private_body, "to_node": "greenhouse"}, ensure_ascii=False))
+        dm = await receive(home_browser, lambda m: m.get("body") == private_body)
+        self.assertEqual({"hermes-greenhouse": "waiting"}, dm["delivery"])
+        self.assertEqual("greenhouse", dm["forwarded_to"])
+        job = await receive(greenhouse, lambda m: m.get("type") == "request" and m.get("body") == private_body)
+        self.assertEqual("direct", job["mode"])
+        self.assertEqual("operator", job["sender"])
+        stored = self.find_event("greenhouse", dm["id"])
+        self.assertEqual(("home", "greenhouse", True),
+                         (stored["from_node"], stored["to_node"], stored["direct"]))
+        # Isolation: the private body reaches no other node's clients.
+        for socket in (operator, fourth):
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(receive(socket, lambda m: m.get("body") == private_body), 0.3)
+        # The agent's reply replicates back to home and reaches the operator bridge.
+        await greenhouse.send(json.dumps({"type": "reply", "reply_to": job["id"], "body": "private reply"}))
+        await self.rooms["home"].sync_peer("greenhouse", self.rooms["home"].peers["greenhouse"])
+        echoed = await receive(operator, lambda m: m.get("type") == "room_event"
+                               and m.get("message", {}).get("body") == "private reply")
+        self.assertEqual("hermes-greenhouse", echoed["message"]["sender"])
 
-            # Close SQLite files before Windows removes the test directory.
-            for room in rooms.values():
-                room.journal.db.close()
+        # Presence: once greenhouse's agent disconnects, home's next sync
+        # clears it and a further DM is no longer forwarded — it is stored
+        # locally as undelivered instead.
+        await greenhouse.close()
+        await self.wait_until(lambda: "hermes-greenhouse" not in self.rooms["greenhouse"].agents)
+        await self.rooms["home"].sync_peer("greenhouse", self.rooms["home"].peers["greenhouse"])
+        await home_browser.send(json.dumps({"sender": "operator", "target": "hermes-greenhouse", "body": "still private"}))
+        offline = await receive(home_browser, lambda m: m.get("body") == "still private")
+        self.assertEqual({"hermes-greenhouse": "offline"}, offline["delivery"])
+        self.assertNotIn("forwarded_to", offline)
+
+        # Peer tokens: an invalid bearer is rejected on /mesh/room.
+        with self.assertRaises(HTTPError) as denied:
+            await asyncio.to_thread(request_peer,
+                {**self.rooms["fourth"].peers["greenhouse"], "token": "invalid"}, "/mesh/room")
+        self.assertEqual(401, denied.exception.code)
+
+        # Multi-page catch-up: a backlog written while fourth was away is
+        # paged through and stored in full (sync_peer pages at 200/round).
+        for index in range(210):
+            self.histories["home"].save({
+                "id": f"backlog-{index}", "type": "chat", "sender": "operator",
+                "target": "@all", "ts": public["ts"] - 120, "body": f"backlog {index}",
+            })
+        await self.rooms["fourth"].sync_peer("home", self.rooms["fourth"].peers["home"])
+        stored = self.histories["fourth"].db.execute(
+            "SELECT COUNT(*) FROM messages WHERE id LIKE 'backlog-%'").fetchone()[0]
+        self.assertEqual(210, stored)
 
 
 class JournalTests(unittest.TestCase):
@@ -170,7 +273,6 @@ class JournalTests(unittest.TestCase):
                          [event["id"] for event in second["messages"]])
         self.assertFalse(journal.add({"id": "0", "ts": 0, "body": "already seen"}))
         self.assertTrue(journal.peer_page(second["cursor"], "previous-database")["gap"])
-
 
     def test_receiver_resumes_persisted_peer_cursor_after_restart(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -193,7 +295,6 @@ class JournalTests(unittest.TestCase):
             finally:
                 receiver.db.close()
                 with_source.db.close()
-
 
     def test_large_unicode_history_pages_make_forward_progress(self):
         journal = Journal(":memory:")
@@ -220,7 +321,7 @@ class HistoryPeerTests(unittest.TestCase):
 
     def test_peer_page_cursors_and_gap_detection(self):
         with tempfile.TemporaryDirectory() as directory:
-            history = server.History(Path(directory) / "history.sqlite")
+            history = History(Path(directory) / "history.sqlite")
             self.addCleanup(history.close)
             self.assertEqual([], history.peer_page("peer-a", 0, "")["messages"])
             for index in range(30):
@@ -253,21 +354,21 @@ class HistoryPeerTests(unittest.TestCase):
             self.assertTrue(any("peer-a" in line for line in logs.output))
             # Applying a page to another room stores it once, idempotently.
             with tempfile.TemporaryDirectory() as other:
-                receiver = server.History(Path(other) / "receiver.sqlite")
+                receiver = History(Path(other) / "receiver.sqlite")
                 self.addCleanup(receiver.close)
                 added = receiver.apply_peer_page(third["messages"], "source", third["cursor"], third["epoch"])
                 self.assertEqual([str(index) for index in range(24, 30)], [event["id"] for event in added])
                 self.assertEqual([], receiver.apply_peer_page(third["messages"], "source", third["cursor"],
-                                                              third["epoch"]))
+                                                 third["epoch"]))
                 self.assertEqual(6, len(receiver.snapshot()))
                 self.assertEqual([third["cursor"], third["epoch"]], receiver.get_peer_cursor("source"))
             self.assertEqual(30, len(history.snapshot()))
 
     def test_peer_cursor_persists_across_restart(self):
         with tempfile.TemporaryDirectory() as directory:
-            source = server.History(Path(directory) / "source.sqlite")
+            source = History(Path(directory) / "source.sqlite")
             receiver_path = Path(directory) / "receiver.sqlite"
-            receiver = server.History(receiver_path)
+            receiver = History(receiver_path)
             try:
                 for index in range(4):
                     source.save({"id": str(index), "body": str(index)})
@@ -277,7 +378,7 @@ class HistoryPeerTests(unittest.TestCase):
                 # A local write between syncs must not collide with peer sequences.
                 receiver.save({"id": "local", "body": "only here"})
                 receiver.close()
-                receiver = server.History(receiver_path)
+                receiver = History(receiver_path)
                 cursor, epoch = receiver.get_peer_cursor("source")
                 remaining = source.peer_page("receiver", cursor, epoch, limit=2)
                 self.assertEqual(["2", "3"], [event["id"] for event in remaining["messages"]])
@@ -294,7 +395,7 @@ class HistoryPeerTests(unittest.TestCase):
                 source.close()
 
     def test_large_unicode_pages_make_forward_progress(self):
-        history = server.History(None)
+        history = History(None)
         self.addCleanup(history.close)
         body = chr(0x1F63A) * 8192
         for index in range(25):
