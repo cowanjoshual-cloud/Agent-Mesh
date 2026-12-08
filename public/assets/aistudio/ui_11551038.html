@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#11151c">
-<title>Hermes Mesh</title>
+<title>Agent-Mesh</title>
 <link rel="icon" href="data:,">
 <style>
   :root {
@@ -65,12 +65,12 @@
 </head>
 <body data-ws-port="__HERMES_WS_PORT__">
 <header>
-  <h1>Hermes Mesh</h1>
+  <h1>Agent-Mesh</h1>
   <span id="connection" role="status">Connecting…</span>
 </header>
 <main>
   <aside aria-labelledby="agents-heading">
-    <h2 id="agents-heading">Your Hermes agents</h2>
+    <h2 id="agents-heading">Your agents</h2>
     <div id="agents"></div>
   </aside>
   <section class="room" aria-label="Shared conversation">
@@ -126,14 +126,14 @@
 
   function targetName(target) {
     if (target === '@all' || target === '@room') return 'Room';
-    if (target === '@agents') return 'All online Hermes';
+    if (target === '@agents') return 'All online agents';
     return target;
   }
 
   function renderRoster(participants) {
     roster = participants;
     recipient.replaceChildren(new Option('Room', '@all'));
-    const group = new Option('All online Hermes', '@agents');
+    const group = new Option('All online agents', '@agents');
     group.disabled = !participants.some(agent => agent.online);
     recipient.add(group);
     agents.replaceChildren();

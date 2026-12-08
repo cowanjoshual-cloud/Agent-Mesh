@@ -1,4 +1,4 @@
-"""Peer configuration and durable public-room history for Hermes Mesh."""
+"""Peer configuration and durable public-room history for Agent-Mesh."""
 
 from hashlib import sha256
 import hmac

@@ -71,7 +71,7 @@ fun PrivateRoomScreen(viewModel: PrivateRoomViewModel, onOpenWorkspace: (() -> U
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(Modifier.weight(1f)) {
-                    Text("Hermes Mesh", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                    Text("Agent-Mesh", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
                     Text(
                         state.status,
                         style = MaterialTheme.typography.bodySmall,
@@ -108,7 +108,7 @@ fun PrivateRoomScreen(viewModel: PrivateRoomViewModel, onOpenWorkspace: (() -> U
                     TextButton(onClick = { showTargets = true }) { Text("To  " + targetLabel(target)) }
                     DropdownMenu(expanded = showTargets, onDismissRequest = { showTargets = false }) {
                         DropdownMenuItem(
-                            text = { Text("All online Hermes") },
+                            text = { Text("All online agents") },
                             onClick = { target = "@agents"; showTargets = false }
                         )
                         state.agents.forEach { agent ->
@@ -125,7 +125,7 @@ fun PrivateRoomScreen(viewModel: PrivateRoomViewModel, onOpenWorkspace: (() -> U
                 }
                 if (state.connected && !targetAvailable) {
                     Text(
-                        if (target == "@agents") "No Hermes agents are online." else "$target is offline.",
+                        if (target == "@agents") "No agents are online." else "$target is offline.",
                         style = MaterialTheme.typography.bodySmall
                     )
                 }
@@ -214,7 +214,7 @@ private fun PrivateRoomBubble(message: PrivateRoomPacket, operator: String) {
 }
 
 private fun targetLabel(target: String): String = when (target) {
-    "@agents" -> "All online Hermes"
+    "@agents" -> "All online agents"
     "@all", "@room", "" -> "Room chat"
     else -> target
 }

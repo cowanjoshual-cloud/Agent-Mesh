@@ -128,7 +128,7 @@ class JarvisOrchestrator {
                     "BROADCAST_TO_ALL",
                     "FOLLOW_UP_ON_AGENT"
                 ),
-                description = "Primary action to execute on the Hermes Mesh."
+                description = "Primary action to execute on Agent-Mesh."
             ),
             "threadTitle" to Schema.string(description = "Title if creating a new thread or DM.", nullable = true),
             "threadMode" to Schema.enumeration(
@@ -368,7 +368,7 @@ class JarvisOrchestrator {
         eventContext: String
     ): Result<String> {
         return try {
-            val prompt = "You are Jarvis, $operatorName's concise voice assistant for Hermes Mesh. " +
+            val prompt = "You are Jarvis, $operatorName's concise voice assistant for Agent-Mesh. " +
                 "Give a 1-sentence spoken status update for: $eventContext"
             val text = runWithFallback(primaryTextModel, fallbackTextModel) { model ->
                 val buffer = StringBuilder()

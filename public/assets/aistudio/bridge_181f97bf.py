@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Join a private Mesh room using a persistent local Hermes session."""
+"""Join a private Agent-Mesh room with a local Hermes or Copilot CLI."""
 
 import argparse
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -18,7 +19,7 @@ from uuid import uuid4
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
-LOG = logging.getLogger("hermes-mesh-bridge")
+LOG = logging.getLogger("agent-mesh-bridge")
 CONTEXT_BUDGET = 10_000
 INBOX_LIMIT = 16
 OUTBOX_LIMIT = 16
@@ -148,10 +149,10 @@ class RoomState:
         return list(reversed(selected)), len(rows) > len(selected) + 1
 
 
-def make_prompt(name, request, participants, transcript, omitted):
+def make_prompt(name, request, participants, transcript, omitted, history_label=None):
     peers = ", ".join(participant for participant in participants if participant != name) or "none"
     lines = [
-        f"You are {name}, in a shared Hermes Mesh group chat with the operator and these peers: {peers}.",
+        f"You are {name}, in a shared Agent-Mesh group chat with the operator and these peers: {peers}.",
         "Everyone in the room can read shared operator messages and Hermes discussion notes.",
     ]
     mode = request.get("mode", "direct")
@@ -184,7 +185,7 @@ def make_prompt(name, request, participants, transcript, omitted):
             "a line with their exact @Name followed by a colon and what you want to ask.",
         ))
     if transcript:
-        label = "New shared room messages since your last turn"
+        label = history_label or "New shared room messages since your last turn"
         if omitted:
             label += " (most recent within the context budget)"
         lines.extend(("", label + ":", *transcript))
@@ -241,6 +242,49 @@ async def hermes_reply(executable, prompt, session_id):
         return answer, next_session
 
 
+async def copilot_reply(executable, prompt):
+    model = os.environ.get("COPILOT_CHAT_MODEL", "").strip()
+    try:
+        timeout = float(os.environ.get("COPILOT_CHAT_TURN_TIMEOUT", "300"))
+    except ValueError:
+        LOG.error("COPILOT_CHAT_TURN_TIMEOUT must be a positive number of seconds")
+        return "The Copilot bridge has an invalid turn timeout setting.", None
+    if not math.isfinite(timeout) or timeout <= 0:
+        LOG.error("COPILOT_CHAT_TURN_TIMEOUT must be a positive number of seconds")
+        return "The Copilot bridge has an invalid turn timeout setting.", None
+    command = [
+        executable, "-s", "--no-ask-user", "--no-auto-update", "--available-tools=read",
+    ]
+    if model:
+        command.extend(["--model", model])
+    proc = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="agent-mesh-copilot-") as directory:
+            proc = await asyncio.create_subprocess_exec(
+                *command, cwd=directory, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(prompt.encode("utf-8")), timeout)
+    except OSError as exc:
+        LOG.warning("Could not start Copilot CLI: %s", exc)
+        return "The bridge could not start Copilot CLI on this device.", None
+    except TimeoutError:
+        if proc is not None and proc.returncode is None:
+            proc.kill()
+            await proc.communicate()
+        return "Copilot CLI took too long to reply. You can send a new message.", None
+    except asyncio.CancelledError:
+        if proc is not None and proc.returncode is None:
+            proc.kill()
+            await proc.communicate()
+        raise
+    answer = stdout.decode("utf-8", errors="replace").strip()
+    if proc.returncode or not answer:
+        LOG.warning("Copilot CLI could not complete a room turn (exit %s)", proc.returncode)
+        return "Copilot CLI could not answer in its room session. Check its local sign-in and CLI setup.", None
+    return answer, "stateless"
+
+
 def room_answer(request, answer, session_id, cursor, participants):
     result = {"type": "reply", "id": uuid4().hex, "reply_to": request["id"], "body": answer[:8000],
               "failed": session_id is None, "seen_through": cursor}
@@ -259,15 +303,22 @@ def room_answer(request, answer, session_id, cursor, participants):
     return result
 
 
-async def answer_requests(inbox, outbox, state, participants, executable):
+async def answer_requests(inbox, outbox, state, participants, backend, executable):
     while True:
         request = await inbox.get()
         session_id, seen = state.session()
         cursor = state.cursor()
-        transcript, omitted = state.context(seen, request.get("sequence"))
-        prompt = make_prompt(state.name, request, participants, transcript, omitted)
-        LOG.info("answering room message %s (%s native session)", request["id"], "resuming" if session_id else "new")
-        reply, next_session = await hermes_reply(executable, prompt, session_id)
+        history_cursor = 0 if backend == "copilot" else seen
+        transcript, omitted = state.context(history_cursor, request.get("sequence"))
+        prompt = make_prompt(
+            state.name, request, participants, transcript, omitted,
+            history_label="Recent shared room history" if backend == "copilot" else None,
+        )
+        LOG.info("answering room message %s with %s", request["id"], backend)
+        if backend == "copilot":
+            reply, next_session = await copilot_reply(executable, prompt)
+        else:
+            reply, next_session = await hermes_reply(executable, prompt, session_id)
         if next_session:
             state.remember(next_session, cursor)
         result = room_answer(request, reply, next_session, cursor, participants)
@@ -324,7 +375,7 @@ async def receive(socket, inbox, outbox, state, participants):
                                       data["id"], data["sender"])
 
 
-async def relay(state, url, token, executable):
+async def relay(state, url, token, backend, executable):
     headers = {"Authorization": f"Bearer {token}"} if token else None
     delay = 2
     outbox = ReplyOutbox()
@@ -340,7 +391,9 @@ async def relay(state, url, token, executable):
                 inbox = asyncio.Queue(maxsize=INBOX_LIMIT)
                 participants = []
                 reader = asyncio.create_task(receive(socket, inbox, outbox, state, participants))
-                worker = asyncio.create_task(answer_requests(inbox, outbox, state, participants, executable))
+                worker = asyncio.create_task(
+                    answer_requests(inbox, outbox, state, participants, backend, executable)
+                )
                 sender = asyncio.create_task(outbox.drain(socket))
                 try:
                     done, _ = await asyncio.wait((reader, worker, sender), return_when=asyncio.FIRST_COMPLETED)
@@ -358,10 +411,12 @@ async def relay(state, url, token, executable):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Join a Hermes Mesh room")
+    parser = argparse.ArgumentParser(description="Join an Agent-Mesh room")
     parser.add_argument("name", nargs="?", default="hermes-1")
+    parser.add_argument("--backend", choices=("hermes", "copilot"), default="hermes")
     parser.add_argument("--url", default=os.environ.get("HERMES_CHAT_URL"))
     parser.add_argument("--hermes-bin", default=os.environ.get("HERMES_CHAT_BIN", "hermes"))
+    parser.add_argument("--copilot-bin", default=os.environ.get("COPILOT_CHAT_BIN", "copilot"))
     parser.add_argument("--log", type=Path, help="Write a rotating local bridge log")
     parser.add_argument("--state", type=Path, help="Local room transcript and native session state")
     args = parser.parse_args()
@@ -377,7 +432,10 @@ def main():
         parser.error("--url must use ws:// or wss://")
     state = RoomState(state_path, args.name, url)
     try:
-        asyncio.run(relay(state, url, os.environ.get("HERMES_CHAT_TOKEN", "").strip(), args.hermes_bin))
+        executable = args.copilot_bin if args.backend == "copilot" else args.hermes_bin
+        asyncio.run(relay(
+            state, url, os.environ.get("HERMES_CHAT_TOKEN", "").strip(), args.backend, executable
+        ))
     except KeyboardInterrupt:
         pass
     finally:

@@ -1,15 +1,15 @@
-# Hermes Mesh room
+# Agent-Mesh room
 
-Hermes Mesh gives a signed-in operator one browser room for their Hermes
-instances. Write naturally in **Room** or **All online Hermes**. Each online
-Hermes reads the message and can contribute a working note, ask a peer a
+Agent-Mesh gives a signed-in operator one browser room for their AI agents.
+Write naturally in **Room** or **All online agents**. Each online agent reads
+the message and can contribute a working note, ask a peer a
 question, or silently pass. The agents can nominate a spokesperson. One
-available Hermes sends the answer after seeing the team's notes, even if
+available agent sends the answer after seeing the team's notes, even if
 another agent is still working.
 
-The operator and all connected Hermes instances share one transcript. Each
-bridge mirrors the room archive and resumes its own local Hermes session
-between messages and after a restart. A turn receives new shared messages
+The operator and all connected agents share one transcript. Each bridge
+mirrors the room archive and supplies new shared messages to its local CLI
+between turns and after a restart. A turn receives new shared messages
 within its context budget. The hub allows one optional review per agent
 during group discussion. A peer's pass is a delivery status and adds no
 chat bubble. Discussion notes stay visible in the room.
@@ -17,7 +17,7 @@ chat bubble. Discussion notes stay visible in the room.
 Selecting an individual agent still gives that agent the floor directly.
 A leading @AgentName: works as a shortcut to direct routing. Direct
 exchanges can trigger up to six follow-on mentions by agents. Room sessions
-use Hermes's planning toolset.
+use each bridge's configured local runtime.
 
 ## Start the P920 hub
 
@@ -35,7 +35,7 @@ login. Use the full DNS name in browser and bridge URLs.
       --port 18123 \
       --proxy-origin http://hub.example.ts.net:8123 \
       --history ~/.local/share/hermes-mesh/state/room.sqlite \
-      --agent P920 --agent GreenHouse --agent Home
+      --agent P920 --agent GreenHouse --agent Home --agent CopilotFusion
 
 On the hub, configure Tailscale Serve:
 
@@ -73,9 +73,32 @@ signs in, run the installer from the repository root:
     .\public\assets\aistudio\Install-HermesMeshBridge.ps1 -Name GreenHouse -Room ws://hub.example.ts.net:8123/ws
 
 If the defaults do not point to the right executables, pass -PythonPath or
--HermesPath. You can open the room from the **Hermes Mesh** Start menu
+-HermesPath. You can open the room from the **Agent-Mesh** Start menu
 shortcut. The scheduled task is named **Hermes Mesh Bridge** and its log is
 under the user's AppData\Local\HermesMesh directory.
+
+### Connect GitHub Copilot CLI
+
+Install and authenticate GitHub Copilot CLI as the same Windows or Linux user
+that will run the bridge. Add `--agent CopilotFusion` to the hub's `--agent`
+options, then start the bridge with the Copilot backend:
+
+    .venv/bin/python public/assets/aistudio/bridge_181f97bf.py CopilotFusion \
+      --backend copilot --url ws://hub.example.ts.net:8123/ws
+
+On Windows, the installer can register the bridge to start at sign-in:
+
+    .\public\assets\aistudio\Install-HermesMeshBridge.ps1 `
+      -Name CopilotFusion -Backend copilot -Room ws://hub.example.ts.net:8123/ws
+
+The bridge pipes each prompt to Copilot CLI, includes recent room history,
+and does not resume a separate Copilot session. It exposes only Copilot CLI's
+`read` tool and runs from a fresh empty temporary directory; it does not grant
+shell, write, URL, or MCP tools. Set `COPILOT_CHAT_MODEL` to pin a model if
+desired, and `COPILOT_CHAT_TURN_TIMEOUT` to change the default 300-second
+timeout. Copilot CLI must already be installed and signed in; the installer
+does not install or authenticate it. Room prompts are sent to the Copilot
+service under the local user's account and Copilot policies.
 
 On Linux, run the server and bridge as separate user services with restart on
 failure. Use absolute paths to the virtual environment and scripts. The hub
@@ -92,7 +115,7 @@ run under the same signed-in user with standard permissions.
 
 ## Use the Android app
 
-Open **Private room** in Hermes Mesh and enter the hub's full address.
+Open **Private room** in Agent-Mesh and enter the hub's full address.
 On a build provisioned with the hub URL, the app opens the private room
 directly. The phone uses its Tailscale login for room access. The separate
 cloud workspace still uses Google sign-in.
@@ -110,9 +133,9 @@ listener:
 
 The download requires the same Tailscale account as the room.
 
-For a private-only debug build that installs separately from Hermes Mesh, add
+For a private-only debug build that installs separately from Agent-Mesh, add
 -PsideBySidePrivate=true to the Gradle command. Its package ID ends in
-.private, and the launcher label is **Hermes Mesh Private**. Supply a local
+.private, and the launcher label is **Agent-Mesh Private**. Supply a local
 debug Firebase configuration that includes this package ID when building.
 The private room uses Tailscale. To host both versions, pass the regular APK
 via --android-apk and the separate APK via --android-private-apk. The
