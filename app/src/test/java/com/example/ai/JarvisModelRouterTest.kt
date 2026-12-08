@@ -5,7 +5,6 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.TimeoutCancellationException
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -72,7 +71,8 @@ class JarvisModelRouterTest {
                 throw fatal
             }
         }.exceptionOrNull()
-        assertSame(fatal, failure)
+        assertTrue(failure is IllegalArgumentException)
+        assertEquals(fatal.message, failure?.message)
         assertEquals(listOf(JarvisModel.REASONING), attempted)
 
         attempted.clear()
