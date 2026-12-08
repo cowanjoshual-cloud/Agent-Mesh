@@ -18,6 +18,8 @@ from uuid import uuid4
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
+from fleet_models import hermes_defaults, identifier, read_catalog, resolve_image
+
 LOG = logging.getLogger("hermes-mesh-bridge")
 CONTEXT_BUDGET = 10_000
 INBOX_LIMIT = 16
@@ -195,15 +197,19 @@ def make_prompt(name, request, participants, transcript, omitted):
     return "\n".join(lines)
 
 
-async def hermes_reply(executable, prompt, session_id):
+async def hermes_reply(executable, prompt, session_id, selection=None, image=None, report_sink=None):
     model = os.environ.get("HERMES_CHAT_MODEL", "").strip()
     with tempfile.TemporaryDirectory(prefix="hermes-mesh-") as directory:
         usage = Path(directory) / "turn.json"
         command = [executable, "-z", prompt, "--usage-file", str(usage), "--toolsets", ROOM_TOOLSET]
         if session_id:
             command.extend(["--resume", session_id])
-        if model:
+        if selection:
+            command.extend(["--provider", selection["provider"], "-m", selection["model"]])
+        elif model:
             command.extend(["-m", model])
+        if image:
+            command.extend(["--image", str(image)])
         try:
             proc = await asyncio.create_subprocess_exec(
                 *command, cwd=Path.home(), stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
@@ -231,7 +237,11 @@ async def hermes_reply(executable, prompt, session_id):
         answer = stdout.decode("utf-8", errors="replace").strip()
         try:
             report = json.loads(usage.read_text(encoding="utf-8"))
-            next_session = report.get("session_id")
+            next_session = report.get("session_id") if isinstance(report, dict) else None
+            if report_sink is not None and isinstance(report, dict) and identifier(report.get("model")):
+                report_sink["model"] = report["model"]
+                if identifier(report.get("provider")):
+                    report_sink["provider"] = report["provider"]
         except (OSError, ValueError):
             next_session = None
         if proc.returncode or not answer or not isinstance(next_session, str) or not next_session:
@@ -259,16 +269,56 @@ def room_answer(request, answer, session_id, cursor, participants):
     return result
 
 
-async def answer_requests(inbox, outbox, state, participants, executable):
+class FleetState:
+    def __init__(self, catalog_path, image_root):
+        self.catalog_path = catalog_path
+        self.image_root = image_root
+        self.models = []
+        self.defaults = {}
+
+    async def advertise(self, socket, executable):
+        while True:
+            self.defaults = await asyncio.to_thread(hermes_defaults, executable)
+            self.models = await asyncio.to_thread(read_catalog, self.catalog_path, self.defaults)
+            await socket.send(json.dumps({"type": "fleet_catalog", "models": self.models,
+                                          "default_model": os.environ.get("HERMES_CHAT_MODEL") or self.defaults.get("default"),
+                                          "default_provider": self.defaults.get("provider")}))
+            await asyncio.sleep(120)
+
+    def selection(self, request):
+        return next((item for item in self.models
+                     if item["provider"] == request.get("provider") and item["model"] == request.get("model")), None)
+
+
+async def answer_requests(inbox, outbox, state, participants, executable, socket=None, fleet=None):
     while True:
         request = await inbox.get()
-        session_id, seen = state.session()
+        selection = fleet.selection(request) if fleet else None
+        scoped = "model" in request
+        image = resolve_image(fleet.image_root, request["image"]) if fleet and "image" in request else None
+        if (scoped and selection is None) or ("image" in request and (
+            image is None or selection is None or "vision" not in selection["capabilities"]
+        )):
+            outbox.offer(room_answer(request, "The selected model or image is unavailable on this machine.",
+                                     None, state.cursor(), participants))
+            continue
+        session_id, seen = (None, state.cursor()) if scoped else state.session()
         cursor = state.cursor()
         transcript, omitted = state.context(seen, request.get("sequence"))
         prompt = make_prompt(state.name, request, participants, transcript, omitted)
         LOG.info("answering room message %s (%s native session)", request["id"], "resuming" if session_id else "new")
-        reply, next_session = await hermes_reply(executable, prompt, session_id)
-        if next_session:
+        if socket:
+            await socket.send(json.dumps({"type": "fleet_work", "job": request["id"]}))
+        report = {}
+        try:
+            if fleet:
+                reply, next_session = await hermes_reply(executable, prompt, session_id, selection, image, report)
+            else:
+                reply, next_session = await hermes_reply(executable, prompt, session_id)
+        finally:
+            if socket:
+                await socket.send(json.dumps({"type": "fleet_work", "job": None, "last_run": report}))
+        if next_session and not scoped:
             state.remember(next_session, cursor)
         result = room_answer(request, reply, next_session, cursor, participants)
         if not outbox.offer(result):
@@ -324,7 +374,7 @@ async def receive(socket, inbox, outbox, state, participants):
                                       data["id"], data["sender"])
 
 
-async def relay(state, url, token, executable):
+async def relay(state, url, token, executable, fleet=None):
     headers = {"Authorization": f"Bearer {token}"} if token else None
     delay = 2
     outbox = ReplyOutbox()
@@ -340,16 +390,19 @@ async def relay(state, url, token, executable):
                 inbox = asyncio.Queue(maxsize=INBOX_LIMIT)
                 participants = []
                 reader = asyncio.create_task(receive(socket, inbox, outbox, state, participants))
-                worker = asyncio.create_task(answer_requests(inbox, outbox, state, participants, executable))
+                worker = asyncio.create_task(answer_requests(inbox, outbox, state, participants, executable, socket, fleet))
                 sender = asyncio.create_task(outbox.drain(socket))
+                tasks = [reader, worker, sender]
+                if fleet:
+                    tasks.append(asyncio.create_task(fleet.advertise(socket, executable)))
                 try:
-                    done, _ = await asyncio.wait((reader, worker, sender), return_when=asyncio.FIRST_COMPLETED)
+                    done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                     for task in done:
                         task.result()
                 finally:
-                    for task in (reader, worker, sender):
+                    for task in tasks:
                         task.cancel()
-                    await asyncio.gather(reader, worker, sender, return_exceptions=True)
+                    await asyncio.gather(*tasks, return_exceptions=True)
         except (OSError, TimeoutError, WebSocketException) as exc:
             LOG.warning("Room disconnected: %s", exc)
         LOG.info("Reconnecting in %s seconds", delay)
@@ -364,6 +417,8 @@ def main():
     parser.add_argument("--hermes-bin", default=os.environ.get("HERMES_CHAT_BIN", "hermes"))
     parser.add_argument("--log", type=Path, help="Write a rotating local bridge log")
     parser.add_argument("--state", type=Path, help="Local room transcript and native session state")
+    parser.add_argument("--catalog", type=Path, help="Provider catalog configuration, reloaded periodically")
+    parser.add_argument("--image-root", type=Path, help="Directory of images eligible for explicit model jobs")
     args = parser.parse_args()
     host = os.environ.get("HERMES_CHAT_HOST", "127.0.0.1")
     port = os.environ.get("HERMES_CHAT_PORT", "8124")
@@ -371,13 +426,14 @@ def main():
     win_base = os.environ.get("LOCALAPPDATA")
     directory = Path(win_base) / "HermesMesh" if win_base else Path.home() / ".local/share/hermes-mesh"
     state_path = args.state or directory / "room-bridge.sqlite"
+    fleet = FleetState(args.catalog or directory / "fleet-catalog.json", args.image_root or directory / "images")
     handlers = [RotatingFileHandler(args.log, maxBytes=1_000_000, backupCount=2, encoding="utf-8")] if args.log else None
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s", handlers=handlers)
     if urlsplit(url).scheme not in {"ws", "wss"}:
         parser.error("--url must use ws:// or wss://")
     state = RoomState(state_path, args.name, url)
     try:
-        asyncio.run(relay(state, url, os.environ.get("HERMES_CHAT_TOKEN", "").strip(), args.hermes_bin))
+        asyncio.run(relay(state, url, os.environ.get("HERMES_CHAT_TOKEN", "").strip(), args.hermes_bin, fleet))
     except KeyboardInterrupt:
         pass
     finally:

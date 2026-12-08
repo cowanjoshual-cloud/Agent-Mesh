@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -37,6 +38,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.network.FleetJob
+import com.example.network.FleetModel
+import com.example.network.PrivateRoomAgent
 import com.example.network.PrivateRoomPacket
 import com.example.ui.PrivateRoomViewModel
 
@@ -46,6 +50,12 @@ fun PrivateRoomScreen(viewModel: PrivateRoomViewModel, onOpenWorkspace: (() -> U
     var target by rememberSaveable { mutableStateOf("@agents") }
     var draft by rememberSaveable { mutableStateOf("") }
     var showTargets by rememberSaveable { mutableStateOf(false) }
+    var showFleet by rememberSaveable { mutableStateOf(false) }
+    var selectedProvider by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedModel by rememberSaveable { mutableStateOf<String?>(null) }
+    var image by rememberSaveable { mutableStateOf("") }
+    val agent = state.agents.firstOrNull { it.name == target }
+    val model = agent?.models?.firstOrNull { it.provider == selectedProvider && it.model == selectedModel }
     var showSettings by rememberSaveable { mutableStateOf(state.address.isBlank()) }
     val history = rememberLazyListState()
 
@@ -79,6 +89,7 @@ fun PrivateRoomScreen(viewModel: PrivateRoomViewModel, onOpenWorkspace: (() -> U
                         modifier = Modifier.testTag("private_room_status")
                     )
                 }
+                if (state.fleetSupported) TextButton(onClick = { showFleet = true }) { Text("Agents") }
                 TextButton(onClick = { showSettings = true }) { Text("Settings") }
             }
             HorizontalDivider()
@@ -109,7 +120,7 @@ fun PrivateRoomScreen(viewModel: PrivateRoomViewModel, onOpenWorkspace: (() -> U
                     DropdownMenu(expanded = showTargets, onDismissRequest = { showTargets = false }) {
                         DropdownMenuItem(
                             text = { Text("All online Hermes") },
-                            onClick = { target = "@agents"; showTargets = false }
+                            onClick = { target = "@agents"; selectedProvider = null; selectedModel = null; showTargets = false }
                         )
                         state.agents.forEach { agent ->
                             DropdownMenuItem(
@@ -119,7 +130,7 @@ fun PrivateRoomScreen(viewModel: PrivateRoomViewModel, onOpenWorkspace: (() -> U
                         }
                         DropdownMenuItem(
                             text = { Text("Room chat") },
-                            onClick = { target = "@all"; showTargets = false }
+                            onClick = { target = "@all"; selectedProvider = null; selectedModel = null; showTargets = false }
                         )
                     }
                 }
@@ -128,6 +139,23 @@ fun PrivateRoomScreen(viewModel: PrivateRoomViewModel, onOpenWorkspace: (() -> U
                         if (target == "@agents") "No Hermes agents are online." else "$target is offline.",
                         style = MaterialTheme.typography.bodySmall
                     )
+                }
+                if (agent != null && state.fleetSupported && (agent.models.isNotEmpty() || selectedModel != null)) {
+                    FleetModelMenu(agent.models, model) { option ->
+                        selectedProvider = option?.provider
+                        selectedModel = option?.model
+                        image = ""
+                    }
+                }
+                if (model != null && "vision" in model.capabilities) {
+                    OutlinedTextField(image, { if (it.length <= 256) image = it }, singleLine = true,
+                        label = { Text("Image filename on ${agent?.name}") }, modifier = Modifier.fillMaxWidth())
+                }
+                if (state.fleetSupported) {
+                    TextButton(
+                        enabled = state.connected && draft.isNotBlank() && !state.planning,
+                        onClick = { viewModel.proposePlan(draft) }
+                    ) { Text(if (state.planning) "Planning…" else "Plan with Jarvis") }
                 }
                 state.notice?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -140,13 +168,66 @@ fun PrivateRoomScreen(viewModel: PrivateRoomViewModel, onOpenWorkspace: (() -> U
                         modifier = Modifier.weight(1f).testTag("private_room_draft")
                     )
                     Button(
-                        enabled = state.connected && targetAvailable && draft.isNotBlank(),
-                        onClick = { if (viewModel.send(draft, target)) draft = "" },
+                        enabled = state.connected && targetAvailable && draft.isNotBlank() &&
+                            (selectedModel == null || (model != null && agent?.activity != "working")),
+                        onClick = {
+                            val sent = if (model == null) viewModel.send(draft, target) else viewModel.sendFleet(
+                                listOf(FleetJob(target, model.provider, model.model, draft.trim(), image.trim().ifBlank { null }))
+                            )
+                            if (sent) {
+                                draft = ""
+                                image = ""
+                            }
+                        },
                         modifier = Modifier.testTag("private_room_send")
                     ) { Text("Send") }
                 }
             }
         }
+    }
+
+    if (showFleet) {
+        AlertDialog(
+            onDismissRequest = { showFleet = false },
+            title = { Text("Agents") },
+            text = {
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.heightIn(max = 420.dp)) {
+                    items(state.agents, key = { it.name }) { FleetAgentDetails(it) }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showFleet = false }) { Text("Done") } }
+        )
+    }
+
+    state.planSummary?.let { summary ->
+        AlertDialog(
+            onDismissRequest = viewModel::dismissPlan,
+            title = { Text("Jarvis assignment") },
+            text = {
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.heightIn(max = 420.dp)) {
+                    item { Text(summary) }
+                    items(state.planJobs, key = { it.target }) { job ->
+                        Column {
+                            Text("${job.target} · ${job.provider} / ${job.model}", fontWeight = FontWeight.SemiBold)
+                            job.image?.let { Text("Image · $it") }
+                            Text(job.body)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = state.connected && state.planJobs.isNotEmpty(),
+                    onClick = {
+                        if (viewModel.sendFleet(state.planJobs)) {
+                            draft = ""
+                            viewModel.dismissPlan()
+                        }
+                    }
+                ) { Text("Dispatch") }
+            },
+            dismissButton = { TextButton(onClick = viewModel::dismissPlan) { Text("Close") } }
+        )
     }
 
     if (showSettings) {
@@ -186,6 +267,40 @@ fun PrivateRoomScreen(viewModel: PrivateRoomViewModel, onOpenWorkspace: (() -> U
             },
             dismissButton = { TextButton(onClick = { showSettings = false }) { Text("Cancel") } }
         )
+    }
+}
+
+@Composable
+private fun FleetModelMenu(models: List<FleetModel>, selected: FleetModel?, onSelect: (FleetModel?) -> Unit) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    Box {
+        TextButton(onClick = { expanded = true }) { Text(selected?.model ?: "Agent default model") }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }, modifier = Modifier.heightIn(max = 330.dp)) {
+            DropdownMenuItem(text = { Text("Agent default model") }, onClick = { onSelect(null); expanded = false })
+            models.forEach { model ->
+                DropdownMenuItem(
+                    text = { Text("${model.provider} / ${model.model}\n${model.price} · ${model.capabilities.joinToString()}") },
+                    onClick = { onSelect(model); expanded = false }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FleetAgentDetails(agent: PrivateRoomAgent) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text("${agent.name} · ${agent.statusLabel()}", fontWeight = FontWeight.SemiBold)
+        if (!agent.online) return@Column
+        agent.activeModel?.let { Text("Running with · " + listOfNotNull(agent.activeProvider, it).joinToString(" / ")) }
+        agent.defaultModel?.let { Text("Default · " + listOfNotNull(agent.defaultProvider, it).joinToString(" / ")) }
+        agent.lastModel?.let { Text("Last reported · " + listOfNotNull(agent.lastProvider, it).joinToString(" / ")) }
+        if (agent.models.isEmpty()) Text("No provider catalog reported.")
+        agent.models.groupBy { it.provider }.forEach { (provider, models) ->
+            val free = models.count { it.price == "free" }
+            val local = models.count { it.price == "local" }
+            Text("$provider · ${models.size} available · $free free · $local local")
+        }
     }
 }
 

@@ -33,6 +33,7 @@ $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
 if ($task -and $task.State -eq 'Running') { Stop-ScheduledTask -TaskName $taskName }
 $bridge = Join-Path $root 'bridge.py'
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'bridge_181f97bf.py') -Destination $bridge -Force
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot "fleet_models.py") -Destination $root -Force
 $log = Join-Path $root 'bridge.log'
 
 $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name

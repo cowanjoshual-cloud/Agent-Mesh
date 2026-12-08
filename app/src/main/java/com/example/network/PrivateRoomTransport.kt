@@ -17,7 +17,45 @@ import okhttp3.WebSocketListener
 import java.util.concurrent.TimeUnit
 
 @JsonClass(generateAdapter = true)
-data class PrivateRoomAgent(val name: String, val online: Boolean)
+data class PrivateRoomAgent(
+    val name: String,
+    val online: Boolean,
+    val activity: String? = null,
+    @Json(name = "active_model") val activeModel: String? = null,
+    @Json(name = "active_provider") val activeProvider: String? = null,
+    @Json(name = "default_model") val defaultModel: String? = null,
+    @Json(name = "default_provider") val defaultProvider: String? = null,
+    @Json(name = "last_model") val lastModel: String? = null,
+    @Json(name = "last_provider") val lastProvider: String? = null,
+    val models: List<FleetModel> = emptyList()
+) {
+    fun statusLabel(): String = when {
+        !online -> "Offline"
+        activity == "working" -> "Working"
+        activity == "idle" -> "Idle"
+        else -> "Connected · work status unknown"
+    }
+}
+
+@JsonClass(generateAdapter = true)
+data class FleetModel(
+    val provider: String,
+    val model: String,
+    val price: String,
+    val capabilities: List<String>
+)
+
+@JsonClass(generateAdapter = true)
+data class FleetJob(
+    val target: String,
+    val provider: String,
+    val model: String,
+    val body: String,
+    val image: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+internal data class FleetPost(val sender: String, val jobs: List<FleetJob>, val type: String = "fleet_jobs")
 
 @JsonClass(generateAdapter = true)
 data class PrivateRoomPacket(
@@ -33,7 +71,8 @@ data class PrivateRoomPacket(
     val messages: List<PrivateRoomPacket> = emptyList(),
     val participants: List<PrivateRoomAgent> = emptyList(),
     val agent: String? = null,
-    val status: String? = null
+    val status: String? = null,
+    @Json(name = "fleet_supported") val fleetSupported: Boolean = false
 )
 
 @JsonClass(generateAdapter = true)
@@ -54,6 +93,7 @@ class PrivateRoomTransport(
     private val moshi = Moshi.Builder().build()
     private val incoming = moshi.adapter(PrivateRoomPacket::class.java)
     private val outgoing = moshi.adapter(PrivateRoomPost::class.java)
+    private val fleetOutgoing = moshi.adapter(FleetPost::class.java)
 
     fun events(endpoint: HttpUrl): Flow<PrivateRoomEvent> = callbackFlow {
         val request = Request.Builder().url(endpoint).build()
@@ -89,6 +129,9 @@ class PrivateRoomTransport(
 
     fun send(socket: WebSocket, sender: String, target: String, body: String): Boolean =
         socket.send(outgoing.toJson(PrivateRoomPost(sender, target, body)))
+
+    fun sendFleet(socket: WebSocket, sender: String, jobs: List<FleetJob>): Boolean =
+        socket.send(fleetOutgoing.toJson(FleetPost(sender, jobs)))
 
     companion object {
         fun endpoint(address: String): HttpUrl? {

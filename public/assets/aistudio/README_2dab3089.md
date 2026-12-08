@@ -117,3 +117,26 @@ debug Firebase configuration that includes this package ID when building.
 The private room uses Tailscale. To host both versions, pass the regular APK
 via --android-apk and the separate APK via --android-private-apk. The
 side-by-side download uses the same path with ?edition=private.
+
+### Agent fleet in the Android private room
+
+Deploy the hub and bridge with `fleet_models.py` beside both scripts and build the updated Android app. Open **Agents** to see each connected bridge, its room workload, default model, last model reported by Hermes, and provider catalog counts. A model selected in the composer applies to that task. **Plan with Jarvis** sends the request and the available free or local model metadata to Gemini. Review the assignments and tap **Dispatch** to send independent tasks together. The hub checks each selected model and agent again before dispatch.
+
+The bridge reads its Hermes default through the redacted Hermes CLI and discovers models from a loopback OpenAI-compatible default endpoint automatically. For additional providers, add `fleet-catalog.json` next to the bridge database (or use `--catalog`). Enter provider endpoints and the name of a credential environment variable once. Model IDs are fetched at startup and refreshed every two minutes. The provider name must match the name understood by that machine's Hermes CLI. Credentials and endpoint URLs stay on the originating bridge.
+
+```json
+{
+  "sources": [
+    {
+      "provider": "openrouter",
+      "url": "https://openrouter.ai/api/v1/models",
+      "token_env": "OPENROUTER_API_KEY",
+      "research": true
+    }
+  ]
+}
+```
+
+Set `research` only where the bridge's Hermes web tools are configured and working. Catalog tool metadata is required for that capability unless the operator explicitly supplies `"tools": true`. OpenAI-compatible providers that omit modality metadata can be marked with `"vision": true` when all models exposed by the endpoint support image input. The Gemini Developer API catalog can be queried with `"kind": "gemini"`. Models with unpublished pricing display **unknown** and remain available for manual selection. The free label reflects catalog input and output pricing. Actual quotas, auxiliary tools, and any Hermes fallback chain are controlled by the node's provider configuration.
+
+For image tasks, place a PNG, JPEG, or WebP in that bridge's `images` directory beside its database (or use `--image-root`), then supply the relative filename. Media stays on the selected machine until Hermes sends it to the selected inference provider. These assignments target bridges attached to the current hub. The work indicator tracks room jobs. A terminal, cron job, or separate Hermes gateway can be active independently.
