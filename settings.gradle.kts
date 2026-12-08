@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "Hermes Mesh"
+rootProject.name = "Agent-Mesh"
 
 include(":app")

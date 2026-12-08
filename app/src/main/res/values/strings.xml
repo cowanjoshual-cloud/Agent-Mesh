@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">Hermes Mesh</string>
+    <string name="app_name">Agent-Mesh</string>
     <string name="nav_chat">Chat</string>
     <string name="nav_agents">Computers</string>
     <string name="nav_forge">Customize</string>
@@ -8,7 +8,7 @@
     <string name="tailscale_off">Tailscale Off</string>
     <string name="open_tailscale">Open Tailscale</string>
 
-    <string name="splash_title">Hermes</string>
+    <string name="splash_title">Agent-Mesh</string>
     <string name="splash_subtitle">Your computers and AI in one place</string>
     <string name="splash_name_label">Your name</string>
     <string name="splash_name_placeholder">Enter your name (e.g. Josh)</string>
@@ -33,6 +33,6 @@
     <string name="status_offline">Offline</string>
     <string name="status_busy">Working</string>
 
-    <string name="notification_channel_service">Hermes Connection</string>
-    <string name="notification_channel_replies">Hermes Replies</string>
+    <string name="notification_channel_service">Agent-Mesh Connection</string>
+    <string name="notification_channel_replies">Agent-Mesh Replies</string>
 </resources>

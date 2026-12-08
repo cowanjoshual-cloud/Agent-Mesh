@@ -33,10 +33,10 @@ class ExampleRobolectricTest {
     val composeTestRule = createComposeRule()
 
     @Test
-    fun `app name matches Hermes Mesh`() {
+    fun `app name matches Agent Mesh`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val appName = context.getString(R.string.app_name)
-        assertEquals("Hermes Mesh", appName)
+        assertEquals("Agent-Mesh", appName)
     }
 
     @Test

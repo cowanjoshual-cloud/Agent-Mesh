@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Join a private Mesh room using a persistent local Hermes session."""
+"""Join a private Agent-Mesh room with a local Hermes or Copilot CLI."""
 
 import argparse
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -20,7 +21,7 @@ from websockets.exceptions import WebSocketException
 
 from fleet_models import hermes_defaults, identifier, read_catalog, resolve_image
 
-LOG = logging.getLogger("hermes-mesh-bridge")
+LOG = logging.getLogger("agent-mesh-bridge")
 CONTEXT_BUDGET = 10_000
 INBOX_LIMIT = 16
 OUTBOX_LIMIT = 16
@@ -150,10 +151,10 @@ class RoomState:
         return list(reversed(selected)), len(rows) > len(selected) + 1
 
 
-def make_prompt(name, request, participants, transcript, omitted):
+def make_prompt(name, request, participants, transcript, omitted, history_label=None):
     peers = ", ".join(participant for participant in participants if participant != name) or "none"
     lines = [
-        f"You are {name}, in a shared Hermes Mesh group chat with the operator and these peers: {peers}.",
+        f"You are {name}, in a shared Agent-Mesh group chat with the operator and these peers: {peers}.",
         "Everyone in the room can read shared operator messages and Hermes discussion notes.",
     ]
     mode = request.get("mode", "direct")
@@ -186,7 +187,7 @@ def make_prompt(name, request, participants, transcript, omitted):
             "a line with their exact @Name followed by a colon and what you want to ask.",
         ))
     if transcript:
-        label = "New shared room messages since your last turn"
+        label = history_label or "New shared room messages since your last turn"
         if omitted:
             label += " (most recent within the context budget)"
         lines.extend(("", label + ":", *transcript))
@@ -251,6 +252,94 @@ async def hermes_reply(executable, prompt, session_id, selection=None, image=Non
         return answer, next_session
 
 
+async def copilot_reply(executable, prompt):
+    model = os.environ.get("COPILOT_CHAT_MODEL", "").strip()
+    try:
+        timeout = float(os.environ.get("COPILOT_CHAT_TURN_TIMEOUT", "300"))
+    except ValueError:
+        LOG.error("COPILOT_CHAT_TURN_TIMEOUT must be a positive number of seconds")
+        return "The Copilot bridge has an invalid turn timeout setting.", None
+    if not math.isfinite(timeout) or timeout <= 0:
+        LOG.error("COPILOT_CHAT_TURN_TIMEOUT must be a positive number of seconds")
+        return "The Copilot bridge has an invalid turn timeout setting.", None
+    command = [
+        executable, "-s", "--no-ask-user", "--no-auto-update", "--available-tools=read",
+    ]
+    if model:
+        command.extend(["--model", model])
+    proc = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="agent-mesh-copilot-") as directory:
+            proc = await asyncio.create_subprocess_exec(
+                *command, cwd=directory, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(prompt.encode("utf-8")), timeout)
+    except OSError as exc:
+        LOG.warning("Could not start Copilot CLI: %s", exc)
+        return "The bridge could not start Copilot CLI on this device.", None
+    except TimeoutError:
+        if proc is not None and proc.returncode is None:
+            proc.kill()
+            await proc.communicate()
+        return "Copilot CLI took too long to reply. You can send a new message.", None
+    except asyncio.CancelledError:
+        if proc is not None and proc.returncode is None:
+            proc.kill()
+            await proc.communicate()
+        raise
+    answer = stdout.decode("utf-8", errors="replace").strip()
+    if proc.returncode or not answer:
+        LOG.warning("Copilot CLI could not complete a room turn (exit %s)", proc.returncode)
+        return "Copilot CLI could not answer in its room session. Check its local sign-in and CLI setup.", None
+    return answer, "stateless"
+
+
+async def codex_reply(executable, prompt):
+    try:
+        timeout = float(os.environ.get("CODEX_CHAT_TURN_TIMEOUT", "300"))
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError
+    except ValueError:
+        LOG.error("CODEX_CHAT_TURN_TIMEOUT must be a positive number of seconds")
+        return "The Codex bridge has an invalid turn timeout setting.", None
+
+    proc = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="agent-mesh-codex-") as directory:
+            response = Path(directory) / "response.txt"
+            command = [
+                executable, "--ask-for-approval", "never", "exec",
+                "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral",
+                "--ignore-user-config", "--output-last-message", str(response),
+            ]
+            model = os.environ.get("CODEX_CHAT_MODEL", "").strip()
+            if model:
+                command.extend(["--model", model])
+            command.append("-")
+            proc = await asyncio.create_subprocess_exec(
+                *command, cwd=directory, stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            await asyncio.wait_for(proc.communicate(prompt.encode("utf-8")), timeout)
+            if proc.returncode == 0 and response.is_file():
+                answer = response.read_text(encoding="utf-8", errors="replace").strip()
+                if answer:
+                    return answer, "stateless"
+            LOG.warning("Codex CLI could not complete a room turn (exit %s)", proc.returncode)
+    except OSError as exc:
+        LOG.warning("Could not run Codex CLI: %s", exc)
+    except (TimeoutError, asyncio.CancelledError) as exc:
+        if proc is not None and proc.returncode is None:
+            proc.kill()
+            await proc.communicate()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        return "Codex took too long to reply. You can send a new message.", None
+    return "Codex could not answer. Check its local sign-in and CLI setup.", None
+
+
 def room_answer(request, answer, session_id, cursor, participants):
     result = {"type": "reply", "id": uuid4().hex, "reply_to": request["id"], "body": answer[:8000],
               "failed": session_id is None, "seen_through": cursor}
@@ -290,13 +379,13 @@ class FleetState:
                      if item["provider"] == request.get("provider") and item["model"] == request.get("model")), None)
 
 
-async def answer_requests(inbox, outbox, state, participants, executable, socket=None, fleet=None):
+async def answer_requests(inbox, outbox, state, participants, executable, socket=None, fleet=None, backend="hermes"):
     while True:
         request = await inbox.get()
         selection = fleet.selection(request) if fleet else None
         scoped = "model" in request
         image = resolve_image(fleet.image_root, request["image"]) if fleet and "image" in request else None
-        if (scoped and selection is None) or ("image" in request and (
+        if (scoped and (backend != "hermes" or selection is None)) or ("image" in request and (
             image is None or selection is None or "vision" not in selection["capabilities"]
         )):
             outbox.offer(room_answer(request, "The selected model or image is unavailable on this machine.",
@@ -304,21 +393,29 @@ async def answer_requests(inbox, outbox, state, participants, executable, socket
             continue
         session_id, seen = (None, state.cursor()) if scoped else state.session()
         cursor = state.cursor()
-        transcript, omitted = state.context(seen, request.get("sequence"))
-        prompt = make_prompt(state.name, request, participants, transcript, omitted)
+        stateless = backend != "hermes"
+        transcript, omitted = state.context(0 if stateless else seen, request.get("sequence"))
+        prompt = make_prompt(
+            state.name, request, participants, transcript, omitted,
+            history_label="Recent shared room history" if stateless else None,
+        )
         LOG.info("answering room message %s (%s native session)", request["id"], "resuming" if session_id else "new")
         if socket:
             await socket.send(json.dumps({"type": "fleet_work", "job": request["id"]}))
         report = {}
         try:
-            if fleet:
+            if backend == "copilot":
+                reply, next_session = await copilot_reply(executable, prompt)
+            elif backend == "codex":
+                reply, next_session = await codex_reply(executable, prompt)
+            elif fleet:
                 reply, next_session = await hermes_reply(executable, prompt, session_id, selection, image, report)
             else:
                 reply, next_session = await hermes_reply(executable, prompt, session_id)
         finally:
             if socket:
                 await socket.send(json.dumps({"type": "fleet_work", "job": None, "last_run": report}))
-        if next_session and not scoped:
+        if next_session and not scoped and not stateless:
             state.remember(next_session, cursor)
         result = room_answer(request, reply, next_session, cursor, participants)
         if not outbox.offer(result):
@@ -374,7 +471,7 @@ async def receive(socket, inbox, outbox, state, participants):
                                       data["id"], data["sender"])
 
 
-async def relay(state, url, token, executable, fleet=None):
+async def relay(state, url, token, executable, fleet=None, backend="hermes"):
     headers = {"Authorization": f"Bearer {token}"} if token else None
     delay = 2
     outbox = ReplyOutbox()
@@ -390,7 +487,9 @@ async def relay(state, url, token, executable, fleet=None):
                 inbox = asyncio.Queue(maxsize=INBOX_LIMIT)
                 participants = []
                 reader = asyncio.create_task(receive(socket, inbox, outbox, state, participants))
-                worker = asyncio.create_task(answer_requests(inbox, outbox, state, participants, executable, socket, fleet))
+                worker = asyncio.create_task(answer_requests(
+                    inbox, outbox, state, participants, executable, socket, fleet, backend
+                ))
                 sender = asyncio.create_task(outbox.drain(socket))
                 tasks = [reader, worker, sender]
                 if fleet:
@@ -411,10 +510,13 @@ async def relay(state, url, token, executable, fleet=None):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Join a Hermes Mesh room")
+    parser = argparse.ArgumentParser(description="Join an Agent-Mesh room")
     parser.add_argument("name", nargs="?", default="hermes-1")
+    parser.add_argument("--backend", choices=("hermes", "copilot", "codex"), default="hermes")
     parser.add_argument("--url", default=os.environ.get("HERMES_CHAT_URL"))
     parser.add_argument("--hermes-bin", default=os.environ.get("HERMES_CHAT_BIN", "hermes"))
+    parser.add_argument("--copilot-bin", default=os.environ.get("COPILOT_CHAT_BIN", "copilot"))
+    parser.add_argument("--codex-bin", default=os.environ.get("CODEX_CHAT_BIN", "codex"))
     parser.add_argument("--log", type=Path, help="Write a rotating local bridge log")
     parser.add_argument("--state", type=Path, help="Local room transcript and native session state")
     parser.add_argument("--catalog", type=Path, help="Provider catalog configuration, reloaded periodically")
@@ -425,15 +527,23 @@ def main():
     url = args.url or f"ws://{host}:{port}/ws"
     win_base = os.environ.get("LOCALAPPDATA")
     directory = Path(win_base) / "HermesMesh" if win_base else Path.home() / ".local/share/hermes-mesh"
-    state_path = args.state or directory / "room-bridge.sqlite"
-    fleet = FleetState(args.catalog or directory / "fleet-catalog.json", args.image_root or directory / "images")
+    if args.backend != "hermes" and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", args.name):
+        parser.error("Non-Hermes participants need a name made of letters, digits, underscores, or hyphens")
+    state_name = "room-bridge.sqlite" if args.backend == "hermes" else f"{args.backend}-{args.name}.sqlite"
+    state_path = args.state or directory / state_name
+    fleet = None
+    if args.backend == "hermes":
+        fleet = FleetState(args.catalog or directory / "fleet-catalog.json", args.image_root or directory / "images")
     handlers = [RotatingFileHandler(args.log, maxBytes=1_000_000, backupCount=2, encoding="utf-8")] if args.log else None
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s", handlers=handlers)
     if urlsplit(url).scheme not in {"ws", "wss"}:
         parser.error("--url must use ws:// or wss://")
     state = RoomState(state_path, args.name, url)
     try:
-        asyncio.run(relay(state, url, os.environ.get("HERMES_CHAT_TOKEN", "").strip(), args.hermes_bin, fleet))
+        executable = {"hermes": args.hermes_bin, "copilot": args.copilot_bin, "codex": args.codex_bin}[args.backend]
+        asyncio.run(relay(
+            state, url, os.environ.get("HERMES_CHAT_TOKEN", "").strip(), executable, fleet, args.backend
+        ))
     except KeyboardInterrupt:
         pass
     finally:

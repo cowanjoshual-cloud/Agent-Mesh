@@ -1,4 +1,4 @@
-"""Protocol and persistence tests for the Hermes Mesh room."""
+"""Protocol and persistence tests for the Agent-Mesh room."""
 
 import asyncio
 import json
