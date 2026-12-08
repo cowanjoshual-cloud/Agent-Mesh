@@ -31,6 +31,8 @@ import com.example.model.TailscaleLinkState
 import com.example.model.ThreadMode
 import com.example.model.TransportStatus
 import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.Channel
@@ -140,6 +142,8 @@ class MeshViewModel(
             }
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val blueprintEdits = Mutex()
 
     private val blueprintFlow: StateFlow<LiveBlueprintState> = cloudRepository.observeActiveBlueprint(currentUserId)
         .map { cloud -> cloud?.toDomain() ?: LiveBlueprintState() }
@@ -700,6 +704,27 @@ class MeshViewModel(
             speakAndLogJarvis("Jarvis proposed a mesh action for operator review.", threadId, speakResult)
             return
         }
+        val blueprintReply = when (plan.actionType) {
+            "RESHAPE_APP" -> plan.blueprintPatch?.let { patch ->
+                saveBlueprintPatch(patch, null).fold(
+                    onSuccess = { changed ->
+                        if (changed) "App updated. ${plan.spokenReply}" else "Those app settings are already in place."
+                    },
+                    onFailure = { "I couldn't save the app change." }
+                )
+            } ?: "I couldn't identify an app change I can apply."
+            "ROLLBACK_BLUEPRINT" -> restorePreviousBlueprint().fold(
+                onSuccess = { restored ->
+                    if (restored) "I undid the last app edit." else "There are no app edits to undo in this session."
+                },
+                onFailure = { "I couldn't restore the previous app settings." }
+            )
+            else -> null
+        }
+        if (blueprintReply != null) {
+            speakAndLogJarvis(blueprintReply, threadId, speakResult)
+            return
+        }
         speakAndLogJarvis(plan.spokenReply, threadId, speakResult)
         when (plan.actionType) {
             "RUN_DISCOVERY" -> runJarvisAutoDiscovery()
@@ -829,21 +854,28 @@ class MeshViewModel(
         voiceEngine.speak(line, flush = true)
     }
 
+    private suspend fun saveBlueprintPatch(patch: BlueprintPatchSpec, label: String?): Result<Boolean> =
+        blueprintEdits.withLock {
+            val current = blueprintFlow.value
+            val updated = jarvisOrchestrator.applyBlueprintPatch(current, patch)
+            if (updated == current) return@withLock Result.success(false)
+
+            cloudRepository.saveBlueprint(updated).map {
+                blueprintHistoryFlow.update { history ->
+                    (listOf(
+                        BlueprintSnapshotEntry(
+                            id = UUID.randomUUID().toString().take(8),
+                            label = label ?: current.themeName,
+                            blueprint = current
+                        )
+                    ) + history).take(12)
+                }
+                true
+            }
+        }
+
     fun applyPatchAndSave(patch: BlueprintPatchSpec, label: String = "Live Patch") {
-        val current = blueprintFlow.value
-        val updated = jarvisOrchestrator.applyBlueprintPatch(current, patch)
-        blueprintHistoryFlow.update { history ->
-            (listOf(
-                BlueprintSnapshotEntry(
-                    id = UUID.randomUUID().toString().take(8),
-                    label = current.themeName,
-                    blueprint = current
-                )
-            ) + history).take(12)
-        }
-        viewModelScope.launch {
-            cloudRepository.saveBlueprint(updated)
-        }
+        viewModelScope.launch { saveBlueprintPatch(patch, label) }
     }
 
     fun applyPresetTheme(presetName: String) {
@@ -883,13 +915,17 @@ class MeshViewModel(
         applyPatchAndSave(patch, patch.themeName ?: "Preset")
     }
 
-    fun rollbackBlueprint() {
+    private suspend fun restorePreviousBlueprint(): Result<Boolean> = blueprintEdits.withLock {
         val history = blueprintHistoryFlow.value
-        val previous = history.firstOrNull() ?: return
-        blueprintHistoryFlow.value = history.drop(1)
-        viewModelScope.launch {
-            cloudRepository.saveBlueprint(previous.blueprint)
+        val previous = history.firstOrNull() ?: return@withLock Result.success(false)
+        cloudRepository.saveBlueprint(previous.blueprint).map {
+            blueprintHistoryFlow.value = history.drop(1)
+            true
         }
+    }
+
+    fun rollbackBlueprint() {
+        viewModelScope.launch { restorePreviousBlueprint() }
     }
 
     fun updateLayoutDensity(density: LayoutDensity) {

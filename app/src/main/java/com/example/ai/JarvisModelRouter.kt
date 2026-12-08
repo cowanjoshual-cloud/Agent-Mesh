@@ -7,8 +7,10 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 
 internal enum class JarvisModel(val id: String, val timeoutMs: Long) {
-    REASONING("gemini-3.8-flash", 22_000L),
-    BALANCED("gemini-3.6-flash", 16_000L),
+    HYDROGEN("gemini-4-hydrogen", 18_000L),
+    REASONING("gemini-3.8-flash", 16_000L),
+    BALANCED("gemini-3.6-flash", 11_000L),
+    ALTERNATE_LITE("gemini-3.1-flash-lite", 10_000L),
     LITE("gemini-3.5-flash-lite", 15_000L)
 }
 
@@ -61,13 +63,13 @@ internal class JarvisModelRouter(
             RegexOption.IGNORE_CASE
         )
         private val reasoningPrompt = Regex(
-            """\b(?:analy[sz]e|architect|audit|compare|debug|diagnose|investigate|trade[- ]offs?|root cause|refactor|troubleshoot|workflow|automation|relay|coordinate)\b|\b(?:then|afterwards)\b""",
+            """\b(?:analy[sz]e|architect|audit|compare|debug|diagnose|investigate|trade[- ]offs?|root cause|refactor|troubleshoot|workflow|automation|relay|coordinate|redesign|reshape|rearrange)\b|\b(?:then|afterwards)\b""",
             RegexOption.IGNORE_CASE
         )
 
-        val routine = listOf(JarvisModel.LITE, JarvisModel.BALANCED)
-        val balanced = listOf(JarvisModel.BALANCED, JarvisModel.LITE)
-        val reasoning = listOf(JarvisModel.REASONING, JarvisModel.BALANCED, JarvisModel.LITE)
+        val routine = listOf(JarvisModel.LITE, JarvisModel.ALTERNATE_LITE, JarvisModel.BALANCED)
+        val balanced = listOf(JarvisModel.BALANCED, JarvisModel.ALTERNATE_LITE, JarvisModel.LITE)
+        val reasoning = listOf(JarvisModel.HYDROGEN, JarvisModel.REASONING, JarvisModel.BALANCED, JarvisModel.LITE)
 
         fun forCommand(prompt: String): List<JarvisModel> = when {
             casualPrompt.matches(prompt.trim()) -> routine

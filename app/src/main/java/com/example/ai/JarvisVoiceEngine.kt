@@ -38,7 +38,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 private const val TAG = "JarvisVoiceEngine"
-private const val GEMINI_TTS_MODEL = "gemini-3.1-flash-tts-preview"
+private const val GEMINI_TTS_MODEL = "gemini-3.8-flash-tts"
 private const val DEFAULT_SAMPLE_RATE = 24_000
 private const val TTS_TIMEOUT_MS = 22_000L
 

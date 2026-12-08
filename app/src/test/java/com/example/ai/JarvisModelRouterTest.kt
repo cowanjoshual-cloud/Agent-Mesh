@@ -34,14 +34,14 @@ class JarvisModelRouterTest {
         val attempted = mutableListOf<JarvisModel>()
         val result = router.generate(JarvisModelRouter.reasoning) {
             attempted += it
-            if (it == JarvisModel.REASONING) throw QuotaFailure()
+            if (it == JarvisModel.HYDROGEN) throw QuotaFailure()
             it
         }
-        assertEquals(listOf(JarvisModel.REASONING, JarvisModel.BALANCED), attempted)
-        assertEquals(JarvisModel.BALANCED, result)
-        assertEquals(JarvisModel.BALANCED, router.generate(JarvisModelRouter.reasoning) { it })
-        now += 60_000
+        assertEquals(listOf(JarvisModel.HYDROGEN, JarvisModel.REASONING), attempted)
+        assertEquals(JarvisModel.REASONING, result)
         assertEquals(JarvisModel.REASONING, router.generate(JarvisModelRouter.reasoning) { it })
+        now += 60_000
+        assertEquals(JarvisModel.HYDROGEN, router.generate(JarvisModelRouter.reasoning) { it })
     }
 
     @Test
@@ -50,9 +50,9 @@ class JarvisModelRouterTest {
         val result = router().generate(JarvisModelRouter.reasoning) {
             attempted += it
             when (it) {
-                JarvisModel.REASONING -> delay(it.timeoutMs + 1)
-                JarvisModel.BALANCED -> throw UnusableJarvisResponse("Invalid response")
-                JarvisModel.LITE -> Unit
+                JarvisModel.HYDROGEN -> delay(it.timeoutMs + 1)
+                JarvisModel.REASONING, JarvisModel.BALANCED -> throw UnusableJarvisResponse("Invalid response")
+                JarvisModel.LITE, JarvisModel.ALTERNATE_LITE -> Unit
             }
             it
         }
@@ -73,7 +73,7 @@ class JarvisModelRouterTest {
         }.exceptionOrNull()
         assertTrue(failure is IllegalArgumentException)
         assertEquals(fatal.message, failure?.message)
-        assertEquals(listOf(JarvisModel.REASONING), attempted)
+        assertEquals(listOf(JarvisModel.HYDROGEN), attempted)
 
         attempted.clear()
         val cancellation = runCatching {
@@ -85,6 +85,6 @@ class JarvisModelRouterTest {
             }
         }.exceptionOrNull()
         assertTrue(cancellation is TimeoutCancellationException)
-        assertEquals(listOf(JarvisModel.REASONING), attempted)
+        assertEquals(listOf(JarvisModel.HYDROGEN), attempted)
     }
 }

@@ -8,10 +8,18 @@ import org.junit.Test
 class JarvisActionPolicyTest {
     @Test
     fun modelGeneratedSideEffectsRequireAnOperatorAction() {
-        for (action in listOf("SEND_MESSAGE", "CREATE_THREAD", "RESHAPE_APP", "ADD_RULE", "ADD_WIDGET",
+        for (action in listOf("SEND_MESSAGE", "CREATE_THREAD", "ADD_RULE", "ADD_WIDGET",
             "RELAY_BETWEEN_AGENTS", "BROADCAST_TO_ALL", "FOLLOW_UP_ON_AGENT", "UNKNOWN")) {
             assertFalse(action, JarvisActionPolicy.permits(action, autonomous = true))
             assertFalse(action, JarvisActionPolicy.permits(action, autonomous = false))
+        }
+    }
+
+    @Test
+    fun operatorCanEditAndUndoTheLiveBlueprint() {
+        for (action in listOf("RESHAPE_APP", "ROLLBACK_BLUEPRINT")) {
+            assertTrue(action, JarvisActionPolicy.permits(action, autonomous = false))
+            assertFalse(action, JarvisActionPolicy.permits(action, autonomous = true))
         }
     }
 
