@@ -6,7 +6,8 @@ param(
     [ValidateSet('hermes', 'copilot', 'codex')][string]$Backend = 'hermes',
     [string]$HermesPath = 'hermes',
     [string]$CopilotPath = 'copilot',
-    [string]$CodexPath = 'codex'
+    [string]$CodexPath = 'codex',
+    [switch]$FullAccess
 )
 
 $ErrorActionPreference = 'Stop'
@@ -43,6 +44,7 @@ $log = Join-Path $root $(if ($Backend -eq 'hermes') { 'bridge.log' } else { "$Ba
 $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $backendArgs = '--backend {0} --{0}-bin "{1}"' -f $Backend, $runtime
 $actionArgs = '"{0}" {1} --url "{2}" --log "{3}" {4}' -f $bridge, $Name, $Room.AbsoluteUri, $log, $backendArgs
+if ($FullAccess) { $actionArgs += ' --full-access' }
 $action = New-ScheduledTaskAction -Execute $pythonw -Argument $actionArgs -WorkingDirectory $env:USERPROFILE
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
 $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited

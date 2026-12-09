@@ -114,9 +114,14 @@ class RoomState:
                  if isinstance(m, dict) and type(m.get("sequence")) is int],
             )
 
+    @property
+    def session_key(self):
+        # Hermes freezes tool permissions at native session creation.
+        return self.name + ":full" if full_access() else self.name
+
     def session(self):
         row = self.db.execute(
-            "SELECT session_id, seen FROM sessions WHERE room_id=? AND agent=?", (self.room_id, self.name),
+            "SELECT session_id, seen FROM sessions WHERE room_id=? AND agent=?", (self.room_id, self.session_key),
         ).fetchone()
         return row if row else (None, 0)
 
@@ -125,7 +130,7 @@ class RoomState:
             self.db.execute(
                 "INSERT INTO sessions VALUES (?, ?, ?, ?) "
                 "ON CONFLICT (room_id, agent) DO UPDATE SET session_id=excluded.session_id, seen=excluded.seen",
-                (self.room_id, self.name, session_id, seen),
+                (self.room_id, self.session_key, session_id, seen),
             )
 
     def context(self, seen, trigger):
@@ -198,11 +203,19 @@ def make_prompt(name, request, participants, transcript, omitted, history_label=
     return "\n".join(lines)
 
 
+def full_access():
+    return os.environ.get("AGENT_MESH_FULL_ACCESS") == "1"
+
+
 async def hermes_reply(executable, prompt, session_id, selection=None, image=None, report_sink=None):
     model = os.environ.get("HERMES_CHAT_MODEL", "").strip()
     with tempfile.TemporaryDirectory(prefix="hermes-mesh-") as directory:
         usage = Path(directory) / "turn.json"
-        command = [executable, "-z", prompt, "--usage-file", str(usage), "--toolsets", ROOM_TOOLSET]
+        command = [executable, "-z", prompt, "--usage-file", str(usage)]
+        if full_access():
+            command.append("--yolo")
+        else:
+            command.extend(["--toolsets", ROOM_TOOLSET])
         if session_id:
             command.extend(["--resume", session_id])
         if selection:
@@ -263,7 +276,7 @@ async def copilot_reply(executable, prompt):
         LOG.error("COPILOT_CHAT_TURN_TIMEOUT must be a positive number of seconds")
         return "The Copilot bridge has an invalid turn timeout setting.", None
     command = [
-        executable, "-s", "--no-ask-user", "--no-auto-update", "--available-tools=read",
+        executable, "-s", "--no-ask-user", "--no-auto-update", "--allow-all" if full_access() else "--available-tools=read",
     ]
     if model:
         command.extend(["--model", model])
@@ -271,7 +284,7 @@ async def copilot_reply(executable, prompt):
     try:
         with tempfile.TemporaryDirectory(prefix="agent-mesh-copilot-") as directory:
             proc = await asyncio.create_subprocess_exec(
-                *command, cwd=directory, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                *command, cwd=Path.home() if full_access() else directory, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(prompt.encode("utf-8")), timeout)
@@ -310,15 +323,17 @@ async def codex_reply(executable, prompt):
             response = Path(directory) / "response.txt"
             command = [
                 executable, "--ask-for-approval", "never", "exec",
-                "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral",
-                "--ignore-user-config", "--output-last-message", str(response),
+                "--sandbox", "danger-full-access" if full_access() else "read-only", "--skip-git-repo-check", "--ephemeral",
+                "--output-last-message", str(response),
             ]
+            if not full_access():
+                command.insert(command.index("--output-last-message"), "--ignore-user-config")
             model = os.environ.get("CODEX_CHAT_MODEL", "").strip()
             if model:
                 command.extend(["--model", model])
             command.append("-")
             proc = await asyncio.create_subprocess_exec(
-                *command, cwd=directory, stdin=asyncio.subprocess.PIPE,
+                *command, cwd=Path.home() if full_access() else directory, stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
@@ -521,7 +536,10 @@ def main():
     parser.add_argument("--state", type=Path, help="Local room transcript and native session state")
     parser.add_argument("--catalog", type=Path, help="Provider catalog configuration, reloaded periodically")
     parser.add_argument("--image-root", type=Path, help="Directory of images eligible for explicit model jobs")
+    parser.add_argument("--full-access", action="store_true", help="Allow room tasks to use the local account's tools, files and network")
     args = parser.parse_args()
+    if args.full_access:
+        os.environ["AGENT_MESH_FULL_ACCESS"] = "1"
     host = os.environ.get("HERMES_CHAT_HOST", "127.0.0.1")
     port = os.environ.get("HERMES_CHAT_PORT", "8124")
     url = args.url or f"ws://{host}:{port}/ws"

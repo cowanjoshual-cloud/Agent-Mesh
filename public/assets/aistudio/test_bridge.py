@@ -85,6 +85,33 @@ class RoomStateTest(unittest.TestCase):
         self.assertTrue(passed["id"])
 
 
+class AccessModeTest(unittest.IsolatedAsyncioTestCase):
+    async def test_full_access_uses_native_tools_and_preserves_restricted_sessions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = RoomState(Path(directory) / "room.sqlite", "Home", "ws://room/ws")
+            state.identify("room")
+            state.remember("original", 1)
+            try:
+                with patch.dict("os.environ", {"AGENT_MESH_FULL_ACCESS": "1"}):
+                    self.assertEqual(state.session(), (None, 0))
+                    state.remember("full", 2)
+                    proc = AsyncMock()
+                    proc.returncode = 0
+                    proc.communicate.return_value = (b"done", b"")
+                    with patch("bridge_181f97bf.asyncio.create_subprocess_exec", return_value=proc) as run:
+                        await copilot_reply("copilot", "hello")
+                        self.assertIn("--allow-all", run.call_args.args)
+                        self.assertNotIn("--available-tools=read", run.call_args.args)
+                        self.assertEqual(run.call_args.kwargs["cwd"], Path.home())
+                        await codex_reply("codex", "hello")
+                        self.assertIn("danger-full-access", run.call_args.args)
+                        self.assertNotIn("--ignore-user-config", run.call_args.args)
+                        self.assertEqual(run.call_args.kwargs["cwd"], Path.home())
+                self.assertEqual(state.session(), ("original", 1))
+            finally:
+                state.db.close()
+
+
 class CopilotReplyTest(unittest.TestCase):
     def test_runs_read_only_copilot_cli_and_returns_stateless_success(self):
         process = type("Process", (), {

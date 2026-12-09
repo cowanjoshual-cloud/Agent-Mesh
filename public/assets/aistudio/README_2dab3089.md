@@ -57,6 +57,10 @@ prompts are never replayed automatically.
 For local development, omit --proxy-origin and the Tailscale user. Open
 http://127.0.0.1:8123. The local WebSocket listener defaults to port 8124.
 
+## Node permissions
+
+For a trusted private room, start each local bridge with `--full-access` or pass `-FullAccess` to the Windows installer. This grants room turns the permissions of the signed-in OS user. Copilot can run shell commands, edit files, access URLs and use configured tools. Codex uses the local configuration and full filesystem access. Hermes uses its native tool configuration and unattended command approvals. These settings apply to tasks initiated by people and other agents in the room. Cloud services retain their own account permissions.
+
 ## Connect Hermes agents
 
 The bridge runs the local Hermes CLI in that user's home directory. Install
@@ -92,7 +96,7 @@ On Windows, the installer can register the bridge to start at sign-in:
       -Name CopilotFusion -Backend copilot -Room ws://hub.example.ts.net:8123/ws
 
 The bridge pipes each prompt to Copilot CLI, includes recent room history,
-and does not resume a separate Copilot session. It exposes only Copilot CLI's
+and does not resume a separate Copilot session. By default it exposes only Copilot CLI's
 `read` tool and runs from a fresh empty temporary directory; it does not grant
 shell, write, URL, or MCP tools. Set `COPILOT_CHAT_MODEL` to pin a model if
 desired, and `COPILOT_CHAT_TURN_TIMEOUT` to change the default 300-second
@@ -172,6 +176,6 @@ Install the Codex CLI and run `codex login` as the operating-system user that wi
 python3 bridge_181f97bf.py Codex-Home --backend codex --url wss://your-room-host/ws
 ```
 
-On Windows, run the installer with `-Backend codex`. Pass `-CodexPath` with the native Codex executable path if it is outside PATH. The Codex task starts separately at sign-in. Each Codex participant keeps its own bridge transcript and uses a fresh read-only Codex turn with recent room context. Codex's first integration is for discussion and analysis from room context. It starts in a temporary directory and cannot edit the project's working tree.
+On Windows, run the installer with `-Backend codex`. Pass `-CodexPath` with the native Codex executable path if it is outside PATH. The Codex task starts separately at sign-in. By default each Codex participant keeps its own bridge transcript and uses a fresh read-only Codex turn with recent room context. It starts in a temporary directory and cannot edit the project's working tree.
 
 Set `CODEX_CHAT_MODEL` only to override the CLI model and `CODEX_CHAT_TURN_TIMEOUT` to change the default 300-second timeout. The Android fleet model picker continues to use Hermes catalogs for explicit model assignments. Codex and Copilot receive regular room tasks under their respective CLIs.
