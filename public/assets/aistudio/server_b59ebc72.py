@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Serve the private Hermes Mesh room and route requests to its bridges."""
+"""Serve the private Agent-Mesh room and route requests to its bridges."""
 
 import argparse
 import asyncio
@@ -24,6 +24,7 @@ from uuid import uuid4
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
+from fleet_models import identifier, normalize_models
 from mesh_peer import authorized_peer, matches_identity, mesh_config, request_peer
 
 LOG = logging.getLogger("hermes-mesh")
@@ -272,13 +273,94 @@ class Room:
         self.session_bridges = set()
         self.group_bridges = set()
         self.pending = {}
+        self.fleet = {}
         self.turn_lock = asyncio.Lock()
 
     def roster(self):
-        return [
-            {"name": name, "online": name in self.agents}
-            for name in dict.fromkeys([*self.names, *self.agents])
-        ]
+        entries = []
+        for name in dict.fromkeys([*self.names, *self.agents]):
+            entry = {"name": name, "online": name in self.agents}
+            if name in self.fleet:
+                entry.update(self.fleet[name])
+            entries.append(entry)
+        return entries
+
+    async def announce_fleet(self):
+        await self.broadcast({"type": "room_roster", "participants": self.roster(), "fleet_supported": True})
+
+    async def update_fleet(self, name, data):
+        fleet = self.fleet.setdefault(name, {})
+        if data["type"] == "fleet_catalog":
+            fleet["models"] = normalize_models(data.get("models"))
+            fleet.setdefault("activity", "idle")
+            for key in ("default_model", "default_provider"):
+                fleet[key] = data[key] if identifier(data.get(key)) else None
+        else:
+            job = data.get("job")
+            if isinstance(job, str) and job in self.pending[name]:
+                exchange, _ = self.pending[name][job]
+                selection = exchange.root.get("fleet_selection") or {}
+                fleet["activity"] = "working"
+                fleet["active_model"] = selection.get("model") or fleet.get("default_model")
+                fleet["active_provider"] = selection.get("provider") or fleet.get("default_provider")
+            elif job is None:
+                fleet["activity"] = "idle"
+                fleet["active_model"] = None
+                fleet["active_provider"] = None
+                report = data.get("last_run")
+                if isinstance(report, dict) and identifier(report.get("model")):
+                    fleet["last_model"] = report["model"]
+                    if identifier(report.get("provider")):
+                        fleet["last_provider"] = report["provider"]
+                    else:
+                        fleet.pop("last_provider", None)
+            else:
+                return
+        await self.announce_fleet()
+
+    async def fleet_jobs(self, client, data):
+        jobs, sender = data.get("jobs"), data.get("sender")
+        if not isinstance(jobs, list) or not 1 <= len(jobs) <= 8 or not isinstance(sender, str) or not sender.strip():
+            await self.send(client, {"type": "room_error", "body": "Invalid fleet assignment."})
+            return
+        messages = []
+        targets = set()
+        for job in jobs:
+            if not isinstance(job, dict):
+                break
+            target, provider, model, body = (job.get(key) for key in ("target", "provider", "model", "body"))
+            image = job.get("image")
+            if not all(isinstance(v, str) and v.strip() for v in (target, provider, model, body)):
+                break
+            if target in targets or target not in self.agents or self.pending.get(target) or len(body) > MESSAGE_LIMIT:
+                break
+            profiles = self.fleet.get(target, {}).get("models", [])
+            profile = next((item for item in profiles
+                            if item["provider"] == provider and item["model"] == model), None)
+            if profile is None or (image is not None and (
+                not isinstance(image, str) or not 0 < len(image) <= 256 or "vision" not in profile["capabilities"]
+            )):
+                break
+            selection = {"provider": provider, "model": model}
+            if image is not None:
+                selection["image"] = image
+            messages.append({"id": uuid4().hex, "sender": sender.strip()[:24], "target": target,
+                             "body": body.strip(), "ts": int(time.time()), "delivery": {},
+                             "fleet_selection": selection})
+            targets.add(target)
+        if len(messages) != len(jobs):
+            await self.send(client, {"type": "room_error",
+                                    "body": "Assignments changed or a selected agent is busy. Refresh and try again."})
+            return
+        dispatches = []
+        for message in messages:
+            exchange = Exchange(message)
+            bridges = self.start_jobs(message, [message["target"]], exchange, mode="direct")
+            dispatches.append((message, bridges))
+        self.history.save(*messages)
+        for message, bridges in dispatches:
+            await self.publish_message(message)
+            await self.dispatch(message, bridges)
 
     def presence_snapshot(self):
         """Agent presence advertised to peers over /mesh/room (issue #4 P3/P4).
@@ -419,7 +501,7 @@ class Room:
             await self.send(client, message)
 
     async def announce_roster(self):
-        event = {"type": "room_roster", "participants": self.roster()}
+        event = {"type": "room_roster", "participants": self.roster(), "fleet_supported": True}
         await self.broadcast(event)
         for client in tuple(self.session_bridges):
             await self.send(client, event)
@@ -468,6 +550,8 @@ class Room:
                 "source_target": message["target"], "target": name, "body": message["body"],
                 "sequence": message["sequence"], "mode": mode,
             }
+            if message.get("fleet_selection"):
+                job.update(message["fleet_selection"])
             if mode == "review":
                 job["question"] = exchange.root["body"]
             elif mode == "final":
@@ -487,6 +571,9 @@ class Room:
                 await self.publish_delivery(message["id"], name, "offline")
 
     async def browser_message(self, client, data):
+        if data.get("type") == "fleet_jobs":
+            await self.fleet_jobs(client, data)
+            return
         sender, target, body = (data.get(key) for key in ("sender", "target", "body"))
         if not all(isinstance(value, str) and value.strip() for value in (sender, target, body)):
             return
@@ -536,6 +623,7 @@ class Room:
         try:
             await self.send(client, {
                 "type": "room_snapshot", "messages": self.history.snapshot(), "participants": self.roster(),
+                "fleet_supported": True,
             })
             async for data in self.read_messages(client):
                 async with self.turn_lock:
@@ -729,7 +817,7 @@ class Room:
 
         body = body[:MESSAGE_LIMIT]
         recipients = []
-        if mode == "direct" and not failed and client in self.session_bridges:
+        if mode == "direct" and not failed and client in self.session_bridges and not exchange.root.get("fleet_selection"):
             mentioned = [agent for agent in self.mentions(body, sender=name)
                          if self.agents.get(agent) in self.session_bridges]
             recipients = mentioned[:exchange.remaining_handoffs]
@@ -797,12 +885,16 @@ class Room:
             await self.announce_roster()
             async for data in messages:
                 async with self.turn_lock:
-                    await self.accept_reply(client, name, data)
+                    if data.get("type") in {"fleet_catalog", "fleet_work"} and shared_session:
+                        await self.update_fleet(name, data)
+                    else:
+                        await self.accept_reply(client, name, data)
         except TimeoutError:
             await client.close(1008, "Bridge did not register")
         finally:
             if name is not None:
                 del self.agents[name]
+                self.fleet.pop(name, None)
                 self.session_bridges.discard(client)
                 self.group_bridges.discard(client)
                 pending = self.pending.pop(name)
@@ -957,7 +1049,7 @@ class DownloadHandler(BaseHTTPRequestHandler):
         if apk_path is None:
             self.send_error(HTTPStatus.NOT_FOUND)
             return
-        filename = "Hermes-Mesh-Private.apk" if private_edition else "Hermes-Mesh.apk"
+        filename = "Agent-Mesh-Private.apk" if private_edition else "Agent-Mesh.apk"
         try:
             apk = apk_path.open("rb")
         except OSError:
@@ -1085,7 +1177,7 @@ async def run(args, ui, history):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Hermes Mesh room")
+    parser = argparse.ArgumentParser(description="Agent-Mesh room")
     parser.add_argument("--port", type=int, default=int(os.environ.get("HERMES_CHAT_PORT", "8123")))
     parser.add_argument("--ws-port", type=int, help="WebSocket port (standalone default: --port + 1)")
     parser.add_argument("--host", default=os.environ.get("HERMES_CHAT_HOST", "127.0.0.1"))

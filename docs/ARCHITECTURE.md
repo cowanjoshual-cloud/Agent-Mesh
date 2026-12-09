@@ -1,8 +1,8 @@
-# Hermes Mesh architecture direction
+# Agent-Mesh architecture direction
 
 ## Product intent
 
-Hermes Mesh should become a distributed operating environment for a human-directed collection of AI agents and compute nodes. Chat is a useful interface, but it is not the system's core abstraction.
+Agent-Mesh should become a distributed operating environment for a human-directed collection of AI agents and compute nodes. Chat is a useful interface, but it is not the system's core abstraction.
 
 The intended topology is:
 

@@ -3,7 +3,10 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')][string]$Name,
     [Parameter(Mandatory)][uri]$Room,
     [string]$PythonPath = 'python',
-    [string]$HermesPath = 'hermes'
+    [ValidateSet('hermes', 'copilot', 'codex')][string]$Backend = 'hermes',
+    [string]$HermesPath = 'hermes',
+    [string]$CopilotPath = 'copilot',
+    [string]$CodexPath = 'codex'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -11,9 +14,10 @@ if ($Room.Scheme -notin @('ws', 'wss') -or $Room.AbsolutePath -ne '/ws') {
     throw 'Room must be a ws:// or wss:// URL ending in /ws.'
 }
 $python = (Get-Command $PythonPath -CommandType Application -ErrorAction Stop).Source
-$hermes = (Get-Command $HermesPath -CommandType Application -ErrorAction Stop).Source
+$runtimePath = @{ hermes = $HermesPath; copilot = $CopilotPath; codex = $CodexPath }[$Backend]
+$runtime = (Get-Command $runtimePath -CommandType Application -ErrorAction Stop).Source
 $root = Join-Path $env:LOCALAPPDATA 'HermesMesh'
-$taskName = 'Hermes Mesh Bridge'
+$taskName = if ($Backend -eq 'copilot') { 'Agent-Mesh Copilot Bridge' } elseif ($Backend -eq 'codex') { "Agent-Mesh Codex Bridge ($Name)" } else { 'Hermes Mesh Bridge' }
 New-Item -ItemType Directory -Force -Path $root | Out-Null
 
 $available = & $python -c 'import importlib.util,sys; print(sys.version_info >= (3,11) and importlib.util.find_spec(''websockets'') is not None)'
@@ -33,15 +37,17 @@ $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
 if ($task -and $task.State -eq 'Running') { Stop-ScheduledTask -TaskName $taskName }
 $bridge = Join-Path $root 'bridge.py'
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'bridge_181f97bf.py') -Destination $bridge -Force
-$log = Join-Path $root 'bridge.log'
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot "fleet_models.py") -Destination $root -Force
+$log = Join-Path $root $(if ($Backend -eq 'hermes') { 'bridge.log' } else { "$Backend-$Name.log" })
 
 $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-$actionArgs = '"{0}" {1} --url "{2}" --log "{3}" --hermes-bin "{4}"' -f $bridge, $Name, $Room.AbsoluteUri, $log, $hermes
+$backendArgs = '--backend {0} --{0}-bin "{1}"' -f $Backend, $runtime
+$actionArgs = '"{0}" {1} --url "{2}" --log "{3}" {4}' -f $bridge, $Name, $Room.AbsoluteUri, $log, $backendArgs
 $action = New-ScheduledTaskAction -Execute $pythonw -Argument $actionArgs -WorkingDirectory $env:USERPROFILE
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
 $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-Register-ScheduledTask -TaskName $taskName -Description 'Connect this signed-in Hermes to the private Mesh room' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+Register-ScheduledTask -TaskName $taskName -Description "Connect this signed-in $Backend CLI to the private Agent-Mesh room" -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
 Start-ScheduledTask -TaskName $taskName
 
 $web = [UriBuilder]::new($Room)
@@ -49,6 +55,6 @@ $web.Scheme = if ($Room.Scheme -eq 'wss') { 'https' } else { 'http' }
 $web.Port = $Room.Port
 $web.Path = '/'
 $web.Query = ''
-$shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Hermes Mesh.url'
+$shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Agent-Mesh.url'
 Set-Content -LiteralPath $shortcut -Value @('[InternetShortcut]', ('URL=' + $web.Uri.AbsoluteUri)) -Encoding ASCII
-Write-Output "Started the Hermes Mesh bridge for $Name. Log: $log"
+Write-Output "Started the $Backend bridge for $Name in Agent-Mesh. Log: $log"

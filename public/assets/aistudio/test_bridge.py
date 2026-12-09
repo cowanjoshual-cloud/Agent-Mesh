@@ -1,16 +1,19 @@
-"""Tests for the bridge's shared transcript and native-session bookkeeping."""
+"""Tests for shared room transcript and local CLI bridge behavior."""
 
 import asyncio
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 from bridge_181f97bf import (
     INBOX_LIMIT,
     OUTBOX_LIMIT,
     ReplyOutbox,
     RoomState,
+    copilot_reply,
+    codex_reply,
     make_prompt,
     receive,
     room_answer,
@@ -45,10 +48,13 @@ class RoomStateTest(unittest.TestCase):
                 self.assertEqual(len(transcript), 2)
                 self.assertIn("Check the note", transcript[0])
                 self.assertIn("New room detail", transcript[1])
+                full_history, _ = reopened.context(0, 4)
+                self.assertEqual(len(full_history), 3)
                 prompt = make_prompt("Alpha", {
                     "sender": "Beta", "target": "Alpha", "body": "What changed?",
-                }, ["Alpha", "Beta"], transcript, omitted)
+                }, ["Alpha", "Beta"], full_history, omitted, history_label="Recent shared room history")
                 self.assertIn("New room detail", prompt)
+                self.assertIn("Recent shared room history", prompt)
                 self.assertIn('"sender": "Beta"', prompt)
                 reopened.identify("different-room")
                 self.assertEqual(reopened.cursor(), 0)
@@ -77,6 +83,69 @@ class RoomStateTest(unittest.TestCase):
         passed = room_answer({"id": "q2", "mode": "consult"}, "[[PASS]]", "session", 4, ["Beta"])
         self.assertEqual(passed["type"], "pass")
         self.assertTrue(passed["id"])
+
+
+class CopilotReplyTest(unittest.TestCase):
+    def test_runs_read_only_copilot_cli_and_returns_stateless_success(self):
+        process = type("Process", (), {
+            "returncode": 0,
+            "communicate": AsyncMock(return_value=(b"Copilot answer", b"")),
+        })()
+
+        async def create_process(*args, **kwargs):
+            return process
+
+        with patch("bridge_181f97bf.asyncio.create_subprocess_exec", side_effect=create_process) as run:
+            answer, session = asyncio.run(copilot_reply("copilot", "room prompt"))
+
+        self.assertEqual((answer, session), ("Copilot answer", "stateless"))
+        command = run.call_args.args
+        self.assertEqual(command[:2], ("copilot", "-s"))
+        self.assertIn("--available-tools=read", command)
+        self.assertIn("--no-ask-user", command)
+        self.assertNotIn("--allow-all-tools", command)
+        self.assertEqual(process.communicate.await_args.args, (b"room prompt",))
+        self.assertTrue(Path(run.call_args.kwargs["cwd"]).name.startswith("agent-mesh-copilot-"))
+
+    def test_failed_copilot_cli_returns_failure_without_success_session(self):
+        process = type("Process", (), {
+            "returncode": 1,
+            "communicate": AsyncMock(return_value=(b"", b"authentication failed")),
+        })()
+
+        async def create_process(*args, **kwargs):
+            return process
+
+        with patch("bridge_181f97bf.asyncio.create_subprocess_exec", side_effect=create_process):
+            answer, session = asyncio.run(copilot_reply("copilot", "room prompt"))
+
+        self.assertIsNone(session)
+        self.assertIn("sign-in", answer)
+
+
+class CodexReplyTest(unittest.IsolatedAsyncioTestCase):
+    async def test_sends_prompt_on_stdin_and_reads_only_final_answer(self):
+        async def create_process(*command, **kwargs):
+            self.assertEqual(command[:5], ("codex", "--ask-for-approval", "never", "exec", "--sandbox"))
+            self.assertEqual(command[5], "read-only")
+            self.assertEqual(command[-1], "-")
+            self.assertNotIn("room prompt", command)
+            self.assertTrue(Path(kwargs["cwd"]).name.startswith("agent-mesh-codex-"))
+            path = Path(command[command.index("--output-last-message") + 1])
+            path.write_text("Final reply", encoding="utf-8")
+            return process
+
+        process = type("Process", (), {"returncode": 0, "communicate": AsyncMock()})()
+        with patch("bridge_181f97bf.asyncio.create_subprocess_exec", side_effect=create_process):
+            self.assertEqual(await codex_reply("codex", "room prompt"), ("Final reply", "stateless"))
+        process.communicate.assert_awaited_once_with(b"room prompt")
+
+    async def test_failed_codex_turn_is_not_reported_as_success(self):
+        process = type("Process", (), {"returncode": 1, "communicate": AsyncMock()})()
+        with patch("bridge_181f97bf.asyncio.create_subprocess_exec", return_value=process):
+            response, session = await codex_reply("codex", "room prompt")
+        self.assertIn("sign-in", response)
+        self.assertIsNone(session)
 
 
 class FakeSocket:
@@ -156,7 +225,7 @@ class ReceiveTest(unittest.TestCase):
 
     def test_requests_queue_up_to_the_limit_then_fail_fast_with_logging(self):
         frames = [identity_frame()] + [request_frame(n) for n in range(INBOX_LIMIT + 3)]
-        with self.assertLogs("hermes-mesh-bridge", level="WARNING") as logs:
+        with self.assertLogs("agent-mesh-bridge", level="WARNING") as logs:
             queued, failed, sent = self.run_receive(frames)
         self.assertEqual(len(queued), INBOX_LIMIT)
         self.assertEqual([frame["reply_to"] for frame in failed],
@@ -167,7 +236,7 @@ class ReceiveTest(unittest.TestCase):
 
     def test_room_error_frames_are_logged(self):
         frames = [identity_frame(), json.dumps({"type": "room_error", "body": "This message is too long."})]
-        with self.assertLogs("hermes-mesh-bridge", level="WARNING") as logs:
+        with self.assertLogs("agent-mesh-bridge", level="WARNING") as logs:
             self.run_receive(frames)
         self.assertTrue(any("too long" in line for line in logs.output))
 

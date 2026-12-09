@@ -295,7 +295,7 @@ class PhoneHubServer(
         <head>
           <meta charset="utf-8">
           <meta name="viewport" content="width=device-width,initial-scale=1">
-          <title>Hermes Mesh Phone Hub</title>
+          <title>Agent-Mesh Phone Hub</title>
           <style>
             body{margin:0;background:#0f0f14;color:#e8e8ee;font-family:ui-monospace,Menlo,monospace;padding:24px}
             .card{max-width:720px;margin:0 auto;background:#1a1a24;border:1px solid #2a2a3a;border-radius:12px;padding:20px}
@@ -326,7 +326,7 @@ class PhoneHubServer(
         curl -fsSL "http://$ip:$httpPort/bridge.py" -o "${'$'}HOME/.hermes-mesh/bridge.py"
         python3 -m pip install --quiet --upgrade websockets || pip3 install --quiet --upgrade websockets || true
         NODE_NAME="hermes-${'$'}(hostname -s | tr '[:upper:]' '[:lower:]')"
-        echo "Starting Hermes Mesh bridge as ${'$'}NODE_NAME -> ws://$ip:$wsPort/ws"
+        echo "Starting Agent-Mesh bridge as ${'$'}NODE_NAME -> ws://$ip:$wsPort/ws"
         HERMES_CHAT_URL="ws://$ip:$wsPort/ws" python3 "${'$'}HOME/.hermes-mesh/bridge.py" "${'$'}NODE_NAME"
     """.trimIndent()
 
@@ -338,7 +338,7 @@ class PhoneHubServer(
         python -m pip install --quiet --upgrade websockets
         ${'$'}nodeName = "hermes-" + (${'$'}env:COMPUTERNAME.ToLower())
         ${'$'}env:HERMES_CHAT_URL = "ws://$ip:$wsPort/ws"
-        Write-Host "Starting Hermes Mesh bridge as ${'$'}nodeName -> ws://$ip:$wsPort/ws"
+        Write-Host "Starting Agent-Mesh bridge as ${'$'}nodeName -> ws://$ip:$wsPort/ws"
         python (Join-Path ${'$'}dir 'bridge.py') ${'$'}nodeName
     """.trimIndent()
 
@@ -368,7 +368,7 @@ class PhoneHubServer(
                 del history[: len(history) - 20]
             ctx_block = "\n".join(history[-12:])
             system = (
-                f"You are {NAME} running on {DEVICE_LABEL} in Hermes Mesh thread '{thread_id}' (mode={context_mode}). "
+                f"You are {NAME} running on {DEVICE_LABEL} in Agent-Mesh thread '{thread_id}' (mode={context_mode}). "
                 "Answer concisely and helpfully. You can collaborate directly with other Hermes nodes or the operator. "
                 "If asked to reshape the mobile app UI or behavior, you may append a [MESH_PATCH]{\"primaryHex\":\"#...\",\"themeName\":\"...\"}[/MESH_PATCH] block."
             )

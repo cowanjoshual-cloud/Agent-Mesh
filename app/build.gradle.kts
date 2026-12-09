@@ -60,7 +60,7 @@ android {
     debug {
       if (sideBySidePrivate) {
         applicationIdSuffix = ".private"
-        manifestPlaceholders["appLabel"] = "Hermes Mesh Private"
+        manifestPlaceholders["appLabel"] = "Agent-Mesh Private"
         buildConfigField("boolean", "PRIVATE_ROOM_ONLY", "true")
       }
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
