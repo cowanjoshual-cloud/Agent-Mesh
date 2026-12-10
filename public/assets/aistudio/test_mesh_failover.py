@@ -57,7 +57,9 @@ class MeshIntegrationTests(unittest.IsolatedAsyncioTestCase):
         for name in names:
             history = History(directory / f"{name}.sqlite")
             self.addCleanup(history.close)
-            room = Room(history, [], node=name, identities=identities)
+            # Home knows this agent by name even when its bridge is on greenhouse.
+            configured = ["operator", "hermes-greenhouse"] if name == "home" else []
+            room = Room(history, configured, node=name, identities=identities)
             ws_server = await serve(room.connect, "127.0.0.1", 0)
             web_server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
             web_server.web = Web(history, b"", None, room=room)

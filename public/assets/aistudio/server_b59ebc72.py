@@ -602,7 +602,7 @@ class Room:
             remote_target = target.strip().lstrip("@")[:64]
             locally_hosted = any(
                 name.casefold() == remote_target.casefold()
-                for name in (*self.names, *self.agents)
+                for name in self.agents
             )
             node = None if locally_hosted else self.remote_host_for(remote_target, data.get("to_node"))
             if node is not None:
