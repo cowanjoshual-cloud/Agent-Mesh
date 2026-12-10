@@ -20,3 +20,6 @@ debug.keystore
 node_modules/
 __pycache__/
 *.pyc
+
+/.venv/
+/.mesh-local/
